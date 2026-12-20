@@ -1,0 +1,31 @@
+name: CoucouSimulator
+options:
+  bundleIdPrefix: ch.helvet.coucou
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.10"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Coucou Simulator
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: "Coucou Simulator utilise le micro du MacBook pour enregistrer des messages vocaux de test."
+
+targets:
+  CoucouSimulator:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    dependencies:
+      - framework: Frameworks/CoucouFFI.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ch.helvet.coucou.simulator
+        OTHER_LDFLAGS:
+          - "-framework Security"
+          - "-framework SystemConfiguration"

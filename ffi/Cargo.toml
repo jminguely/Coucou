@@ -1,0 +1,37 @@
+[package]
+name = "coucou-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "coucou_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+base64 = "0.22"
+coucou-core = { path = "../core" }
+coucou-device = { path = "../device" }
+hex = "0.4"
+iroh = "1.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+uniffi = { version = "0.33", features = ["cli"] }
+uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# UniFFI proc-macro scaffolding expands `unsafe` FFI extern blocks internally;
+# `coucou-core` and `coucou-device` keep `unsafe_code = "forbid"`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+panic = "deny"

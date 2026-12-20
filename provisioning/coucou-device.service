@@ -1,0 +1,30 @@
+[Unit]
+Description=Coucou Voice Messaging Box Daemon
+After=network-online.target sound.target bluetooth.target data.mount
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+User=coucou
+Group=coucou
+SupplementaryGroups=gpio i2c spi audio bluetooth
+ExecStartPre=/usr/local/bin/coucou-ota-guard
+ExecStart=/data/app/current/coucou-device
+Restart=on-failure
+RestartSec=3
+WatchdogSec=30
+
+# Strict systemd sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/data
+MemoryMax=256M
+AmbientCapabilities=
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+name: Coucou
+options:
+  bundleIdPrefix: ch.helvet.coucou
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Coucou
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: "Coucou utilise le micro pour enregistrer vos messages vocaux et les prénoms des cartes photo."
+    INFOPLIST_KEY_NSCameraUsageDescription: "Coucou utilise la caméra pour scanner le QR code sous la boîte ou une invitation familiale."
+    INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Coucou utilise le Bluetooth uniquement lors de l'installation ou du changement de Wi-Fi de votre boîte."
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Coucou se connecte directement à vos boîtes sur le réseau local."
+
+targets:
+  CoucouIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ch.helvet.coucou.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""

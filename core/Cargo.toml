@@ -1,0 +1,36 @@
+[package]
+name = "coucou-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "coucou_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+ciborium = "0.2"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+iroh = "1.7"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

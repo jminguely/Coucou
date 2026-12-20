@@ -1,0 +1,39 @@
+# Rust
+/target/
+/fuzz/target/
+**/*.rs.bk
+
+# Apple / Xcode / Swift
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+.build/
+.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
+build/
+dist/
+
+# Generated XCFrameworks & UniFFI bindings (rebuilt via make build-apple)
+companion/ios/Frameworks/
+companion/ios/Sources/Generated/
+simulator/macos/Frameworks/
+simulator/macos/Sources/Generated/
+
+# Local runtime & secrets
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.key
+.env
+.env.local
+
+# Impeccable — never blanket-ignore .impeccable/ (commit config.json, surfaces/, design.json)
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+
+# macOS
+.DS_Store

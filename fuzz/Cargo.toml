@@ -1,0 +1,26 @@
+[package]
+name = "coucou-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+coucou-core = { path = "../core" }
+
+[[bin]]
+name = "wire_frame"
+path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ble_gatt"
+path = "fuzz_targets/ble_gatt.rs"
+test = false
+doc = false
+bench = false

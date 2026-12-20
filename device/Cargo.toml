@@ -1,0 +1,30 @@
+[package]
+name = "coucou-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "coucou_device"
+path = "src/lib.rs"
+
+[[bin]]
+name = "coucou-device"
+path = "src/main.rs"
+
+[dependencies]
+coucou-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rppal = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
