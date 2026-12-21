@@ -49,6 +49,28 @@ fn main() -> ExitCode {
         return run_hw_test(target);
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--data-dir") {
+        let data_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data"));
+        let app_dir = data_dir.join("app");
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("coucou-device: failed to start async runtime: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(coucou_device::daemon::run_daemon(&data_dir, &app_dir)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("coucou-device daemon error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     println!(
         "coucou-device v{} — embedded daemon ready.\n\
          Usage:\n\

@@ -4,7 +4,9 @@
 //! logic runs on Raspberry Pi 3B, inside macOS `CoucouSimulator.app`, and in
 //! deterministic unit/E2E tests.
 
+pub mod daemon;
 pub mod drivers;
 pub mod hal;
 pub mod ota_guard;
+pub mod sd_notify;
 pub mod state_machine;

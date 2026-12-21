@@ -13,6 +13,7 @@ public struct VoiceMessageItem: Identifiable, Sendable {
     public let durationSeconds: Int
     public let createdAt: Date
     public let waveform: [CGFloat]
+    public let pcmSamples: [Int16]
     public var deliveryState: MessageDeliveryState
     public var isUnread: Bool
 }
@@ -81,6 +82,7 @@ public final class CoucouAppStore {
                     durationSeconds: 3,
                     createdAt: Date(),
                     waveform: Self.sampleWaveform(seed: 1),
+                    pcmSamples: [],
                     deliveryState: .received,
                     isUnread: false
                 ),
@@ -171,6 +173,7 @@ public final class CoucouAppStore {
                         durationSeconds: 7,
                         createdAt: Date().addingTimeInterval(-180),
                         waveform: Self.sampleWaveform(seed: 3),
+                        pcmSamples: [],
                         deliveryState: .received,
                         isUnread: true
                     ),
@@ -180,15 +183,19 @@ public final class CoucouAppStore {
         hasCompletedOnboarding = true
     }
 
-    public func sendVoiceMessage(to contactID: UUID, durationSeconds: Int) {
+    public func sendVoiceMessage(to contactID: UUID, durationSeconds: Int, pcmSamples: [Int16] = []) {
         guard let idx = conversations.firstIndex(where: { $0.id == contactID }) else { return }
         let isOnline = conversations[idx].isOnline
+        let waveform = pcmSamples.isEmpty
+            ? Self.sampleWaveform(seed: durationSeconds + conversations[idx].messages.count)
+            : IOSVoiceAudioEngine.extractWaveform(from: pcmSamples)
         let msg = VoiceMessageItem(
             id: UUID(),
             isIncoming: false,
             durationSeconds: max(1, durationSeconds),
             createdAt: Date(),
-            waveform: Self.sampleWaveform(seed: durationSeconds + conversations[idx].messages.count),
+            waveform: waveform,
+            pcmSamples: pcmSamples,
             deliveryState: isOnline ? .received : .queued,
             isUnread: false
         )
@@ -197,11 +204,13 @@ public final class CoucouAppStore {
         #if DEBUG && targetEnvironment(simulator)
         if let port = conversations[idx].simPort,
            let myPeer = conversations[idx].myPeerNodeIdHex {
+            let pcmB64 = IOSVoiceAudioEngine.encodePCMBase64(pcmSamples)
             Task {
                 try? await SimBoxBridgeClient.sendVoice(
                     port: port,
                     peerNodeIdHex: myPeer,
-                    durationMs: max(1, durationSeconds) * 1000
+                    durationMs: max(1, durationSeconds) * 1000,
+                    pcmI16Base64: pcmB64
                 )
             }
         }
@@ -269,13 +278,18 @@ public final class CoucouAppStore {
                         for item in pulled {
                             let msgId = UUID(uuidString: item.msg_id) ?? UUID()
                             if !conversations[cIdx].messages.contains(where: { $0.id == msgId }) {
+                                let pcm = IOSVoiceAudioEngine.decodePCMBase64(item.pcm_i16_b64)
+                                let wave = pcm.isEmpty
+                                    ? Self.sampleWaveform(seed: item.duration_ms)
+                                    : IOSVoiceAudioEngine.extractWaveform(from: pcm)
                                 conversations[cIdx].messages.append(
                                     VoiceMessageItem(
                                         id: msgId,
                                         isIncoming: true,
                                         durationSeconds: max(1, item.duration_ms / 1000),
                                         createdAt: Date(timeIntervalSince1970: TimeInterval(item.created_at_utc)),
-                                        waveform: Self.sampleWaveform(seed: item.duration_ms),
+                                        waveform: wave,
+                                        pcmSamples: pcm,
                                         deliveryState: .received,
                                         isUnread: true
                                     )

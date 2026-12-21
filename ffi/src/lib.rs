@@ -354,6 +354,7 @@ struct SimBoxInner {
     ble_session: Option<BleSession>,
     ble_loopback_port: Option<u16>,
     sim_http_port: Option<u16>,
+    last_box_recorded_pcm: Option<Vec<i16>>,
     wifi_online: bool,
     wifi_ssid: Option<String>,
     logs: Vec<String>,
@@ -436,6 +437,7 @@ impl CoucouBoxSimulator {
             ble_session: None,
             ble_loopback_port: None,
             sim_http_port: None,
+            last_box_recorded_pcm: None,
             wifi_online: true,
             wifi_ssid: None,
             logs: Vec::new(),
@@ -865,6 +867,7 @@ impl CoucouBoxSimulator {
 }
 
 fn set_recorded_pcm(guard: &mut SimBoxInner, pcm: Vec<i16>) {
+    guard.last_box_recorded_pcm = Some(pcm.clone());
     guard.controller.audio_mut().pending_recorded_pcm = pcm;
 }
 
@@ -911,7 +914,7 @@ async fn handle_sim_http_conn(
         }
     }
 
-    let max_body = 256 * 1024;
+    let max_body = 4 * 1024 * 1024; // up to 4 MiB for 60s uncompressed Simulator PCM bridge
     if content_len > max_body {
         write_http_json(stream, 413, r#"{"error":"payload too large"}"#).await;
         return Ok(());
@@ -1113,6 +1116,8 @@ fn dispatch_sim_http(
             struct VoiceReq {
                 peer_node_id_hex: String,
                 duration_ms: u32,
+                #[serde(default)]
+                pcm_i16_b64: Option<String>,
             }
             let Ok(req) = serde_json::from_slice::<VoiceReq>(body) else {
                 return (400, r#"{"error":"invalid voice request"}"#.into());
@@ -1126,23 +1131,35 @@ fn dispatch_sim_http(
             let Some(peer) = guard.controller.store().get_peer(&peer_id).ok().flatten() else {
                 return (401, r#"{"error":"peer not authorized"}"#.into());
             };
-            // Pleasant audible chime/voice tone so pressing Vert Écouter plays real audio on MacBook!
-            let sample_count = ((req.duration_ms.clamp(800, 10_000) as usize) * 24).min(96_000);
-            let pcm: Vec<i16> = (0..sample_count)
-                .map(|i| {
-                    let t = (i as f64) / 24_000.0;
-                    let freq = if t < 0.35 { 523.25 } else { 659.25 };
-                    let env = (t * 10.0).min(1.0);
-                    ((2.0 * std::f64::consts::PI * freq * t).sin() * 12_000.0 * env) as i16
-                })
-                .collect();
+
+            let mut pcm: Vec<i16> = if let Some(b64) = req.pcm_i16_b64
+                && let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                && raw_bytes.len() >= 2
+            {
+                let (chunks, _) = raw_bytes.as_chunks::<2>();
+                chunks.iter().map(|c| i16::from_le_bytes(*c)).collect()
+            } else {
+                // Fallback pleasant chime if caller did not capture mic PCM
+                let sample_count = ((req.duration_ms.clamp(800, 10_000) as usize) * 24).min(96_000);
+                (0..sample_count)
+                    .map(|i| {
+                        let t = (i as f64) / 24_000.0;
+                        let freq = if t < 0.35 { 523.25 } else { 659.25 };
+                        let env = (t * 10.0).min(1.0);
+                        ((2.0 * std::f64::consts::PI * freq * t).sin() * 12_000.0 * env) as i16
+                    })
+                    .collect()
+            };
+
+            normalize_pcm_i16(&mut pcm);
+            let peaks = extract_waveform_peaks(&pcm, 28);
             let encoded = encode_audio_pcm_v1(&pcm);
             let msg_id = Uuid::now_v7();
             if let Err(e) = guard.controller.store().store_inbox_message(
                 msg_id,
                 &peer_id,
                 req.duration_ms,
-                &extract_waveform_peaks(&pcm, 28),
+                &peaks,
                 &encoded,
                 now_unix_secs(),
             ) {
@@ -1153,9 +1170,10 @@ fn dispatch_sim_http(
                 color: peer.color,
             });
             guard.push_log(format!(
-                "Nouveau coucou reçu depuis l'iPhone de {} ({} s) !",
+                "Nouveau vocal reçu de {} ({} s, {} éch. PCM)",
                 peer.display_name,
-                req.duration_ms / 1000
+                req.duration_ms / 1000,
+                pcm.len()
             ));
             (200, serde_json::json!({ "msg_id": msg_id.to_string() }).to_string())
         }
@@ -1181,10 +1199,23 @@ fn dispatch_sim_http(
             let mut items = Vec::new();
             let now = now_unix_secs();
             for env in pending {
+                // Note: in Simulator HTTP bridge, the iPhone does not hold a Rust X25519 key yet,
+                // so we return the companion-recorded preview PCM stored alongside the box event if available.
+                let pcm_b64 = guard
+                    .last_box_recorded_pcm
+                    .as_ref()
+                    .map(|samples| {
+                        let mut raw = Vec::with_capacity(samples.len() * 2);
+                        for &s in samples {
+                            raw.extend_from_slice(&s.to_le_bytes());
+                        }
+                        base64::engine::general_purpose::STANDARD.encode(raw)
+                    });
                 items.push(serde_json::json!({
                     "msg_id": env.msg_id.to_string(),
                     "duration_ms": env.duration_ms,
                     "created_at_utc": env.created_at_utc,
+                    "pcm_i16_b64": pcm_b64,
                 }));
                 let _ = guard
                     .controller
@@ -1198,6 +1229,33 @@ fn dispatch_sim_http(
                 ));
             }
             (200, serde_json::json!({ "messages": items }).to_string())
+        }
+        ("POST", "/sim/settings") => {
+            #[derive(serde::Deserialize)]
+            struct SettingsReq {
+                max_volume_pct: u8,
+                quiet_start_min: u16,
+                quiet_end_min: u16,
+            }
+            let Ok(req) = serde_json::from_slice::<SettingsReq>(body) else {
+                return (400, r#"{"error":"invalid settings"}"#.into());
+            };
+            if let Ok(mut guard) = lock_inner(inner) {
+                let mut s = guard.controller.store().get_settings().unwrap_or_default();
+                s.max_volume_pct = req.max_volume_pct;
+                s.quiet_start_min = req.quiet_start_min;
+                s.quiet_end_min = req.quiet_end_min;
+                let _ = guard.controller.store().save_settings(&s);
+                guard.push_log(format!(
+                    "Réglages boîte mis à jour : volume max {} %, heures calmes {:02}:{:02}–{:02}:{:02}",
+                    s.max_volume_pct,
+                    s.quiet_start_min / 60,
+                    s.quiet_start_min % 60,
+                    s.quiet_end_min / 60,
+                    s.quiet_end_min % 60
+                ));
+            }
+            (200, r#"{"ok":true}"#.into())
         }
         _ => (404, r#"{"error":"not found"}"#.into()),
     }

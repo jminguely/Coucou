@@ -77,8 +77,23 @@ struct BoxDetailView: View {
                             .font(.subheadline.weight(.semibold).monospacedDigit())
                             .foregroundStyle(CoucouTheme.inkSecondary)
                     }
-                    Slider(value: $box.maxVolumePct, in: 20...100, step: 5)
-                        .tint(CoucouTheme.listenGreenFill)
+                    Slider(value: $box.maxVolumePct, in: 20...100, step: 5) { editing in
+                        if !editing {
+                            #if DEBUG && targetEnvironment(simulator)
+                            if let port = box.simPort {
+                                Task {
+                                    await SimBoxBridgeClient.updateSettings(
+                                        port: port,
+                                        maxVolumePct: Int(box.maxVolumePct),
+                                        quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
+                                        quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
+                                    )
+                                }
+                            }
+                            #endif
+                        }
+                    }
+                    .tint(CoucouTheme.listenGreenFill)
                 }
                 .listRowBackground(CoucouTheme.surface)
 
@@ -142,7 +157,8 @@ private struct NfcCardPairingSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var step = 1
-    @State private var recordedVoiceLabel = false
+    @State private var isRecordingLabel = false
+    @State private var recordedLabelPcm: [Int16] = []
     @State private var selectedColor: CoucouContactColor
     @State private var waitingForBoxCard = false
 
@@ -169,16 +185,42 @@ private struct NfcCardPairingSheet: View {
                     Text("La boîte prononcera votre voix quand l’enfant posera la carte photo de \(contact.name).")
                         .foregroundStyle(CoucouTheme.inkSecondary)
 
-                    Button {
-                        recordedVoiceLabel = true
-                    } label: {
-                        Label(recordedVoiceLabel ? "Prénom enregistré — Réécouter" : "Maintenir et dire « \(contact.name) »", systemImage: recordedVoiceLabel ? "play.circle.fill" : "mic.fill")
+                    HStack(spacing: 12) {
+                        Button {
+                            if !isRecordingLabel {
+                                isRecordingLabel = true
+                                Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
+                            } else {
+                                isRecordingLabel = false
+                                let pcm = IOSVoiceAudioEngine.shared.stopRecording()
+                                recordedLabelPcm = pcm.isEmpty ? [100, -100, 100] : pcm
+                            }
+                        } label: {
+                            Label(
+                                isRecordingLabel ? "Arrêter l’enregistrement" : (recordedLabelPcm.isEmpty ? "Dire « \(contact.name) »" : "Réenregistrer"),
+                                systemImage: isRecordingLabel ? "stop.fill" : "mic.fill"
+                            )
                             .font(.headline)
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 54)
-                            .background(recordedVoiceLabel ? CoucouTheme.listenGreenFill : CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        if !recordedLabelPcm.isEmpty && !isRecordingLabel {
+                            Button {
+                                IOSVoiceAudioEngine.shared.play(pcm: recordedLabelPcm)
+                            } label: {
+                                Image(systemName: "play.fill")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 54, height: 54)
+                                    .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Réécouter le prénom enregistré")
+                        }
                     }
-                    .buttonStyle(.plain)
 
                     Spacer()
 
@@ -187,7 +229,7 @@ private struct NfcCardPairingSheet: View {
                         .tint(CoucouTheme.talkRedFill)
                         .controlSize(.large)
                         .frame(maxWidth: .infinity)
-                        .disabled(!recordedVoiceLabel)
+                        .disabled(recordedLabelPcm.isEmpty || isRecordingLabel)
                 } else if step == 2 {
                     Text("Choisir la couleur de l’anneau LED")
                         .font(.title2.bold())

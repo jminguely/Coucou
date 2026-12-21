@@ -37,6 +37,7 @@ public enum SimBoxBridgeClient {
         public let msg_id: String
         public let duration_ms: Int
         public let created_at_utc: Int
+        public let pcm_i16_b64: String?
     }
 
     public struct PullOutboxResponse: Decodable, Sendable {
@@ -118,15 +119,47 @@ public enum SimBoxBridgeClient {
         let _: [String: Bool] = try await post(port: port, path: "/sim/start-nfc-pairing", payload: body)
     }
 
-    public static func sendVoice(port: Int, peerNodeIdHex: String, durationMs: Int) async throws {
+    public static func sendVoice(
+        port: Int,
+        peerNodeIdHex: String,
+        durationMs: Int,
+        pcmI16Base64: String? = nil
+    ) async throws {
         struct Payload: Encodable {
             let peer_node_id_hex: String
             let duration_ms: Int
+            let pcm_i16_b64: String?
         }
         let _: [String: String] = try await post(
             port: port,
             path: "/sim/send-voice",
-            payload: Payload(peer_node_id_hex: peerNodeIdHex, duration_ms: durationMs)
+            payload: Payload(
+                peer_node_id_hex: peerNodeIdHex,
+                duration_ms: durationMs,
+                pcm_i16_b64: pcmI16Base64
+            )
+        )
+    }
+
+    public static func updateSettings(
+        port: Int,
+        maxVolumePct: Int,
+        quietStartMin: Int,
+        quietEndMin: Int
+    ) async {
+        struct Payload: Encodable {
+            let max_volume_pct: Int
+            let quiet_start_min: Int
+            let quiet_end_min: Int
+        }
+        let _: [String: Bool]? = try? await post(
+            port: port,
+            path: "/sim/settings",
+            payload: Payload(
+                max_volume_pct: maxVolumePct,
+                quiet_start_min: quietStartMin,
+                quiet_end_min: quietEndMin
+            )
         )
     }
 

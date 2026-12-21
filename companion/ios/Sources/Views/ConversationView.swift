@@ -56,10 +56,18 @@ struct ConversationView: View {
                                     isPlaying: playingMessageID == msg.id
                                 ) {
                                     if playingMessageID == msg.id {
+                                        IOSVoiceAudioEngine.shared.stopPlayback()
                                         playingMessageID = nil
                                     } else {
                                         playingMessageID = msg.id
                                         store.markPlayed(contactID: contact.id, messageID: msg.id)
+                                        if !msg.pcmSamples.isEmpty {
+                                            IOSVoiceAudioEngine.shared.play(pcm: msg.pcmSamples) {
+                                                if playingMessageID == msg.id {
+                                                    playingMessageID = nil
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -123,6 +131,7 @@ struct ConversationView: View {
         if !isRecording {
             isRecording = true
             recordingSeconds = 1
+            Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
             recordTimer?.invalidate()
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in
@@ -137,9 +146,10 @@ struct ConversationView: View {
             recordTimer?.invalidate()
             recordTimer = nil
             let secs = recordingSeconds
+            let capturedPcm = IOSVoiceAudioEngine.shared.stopRecording()
             isRecording = false
             recordingSeconds = 0
-            store.sendVoiceMessage(to: id, durationSeconds: secs)
+            store.sendVoiceMessage(to: id, durationSeconds: secs, pcmSamples: capturedPcm)
         }
     }
 }
