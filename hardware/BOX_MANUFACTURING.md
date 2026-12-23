@@ -90,7 +90,7 @@ make ota-keygen
 
 ## 4. Distribuer l’app compagnon iOS via TestFlight
 
-Le projet utilise directement le pipeline Helvet configuré pour Team **`JM65HN37L3`** et Bundle ID **`ch.helvet.coucou.ios`**.
+Le projet utilise directement le pipeline Helvet configuré pour Team **`7Q735N778K`** et Bundle ID **`ch.helvet.coucou.ios`**.
 
 ### Pré-requis App Store Connect (une seule fois)
 1. Crée l’app **`Coucou`** (`ch.helvet.coucou.ios`) dans [App Store Connect](https://appstoreconnect.apple.com/apps).
