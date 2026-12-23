@@ -3,28 +3,43 @@ import SwiftUI
 import UIKit
 #endif
 
-/// 5-step zero-jargon Box Setup Wizard (`PRODUCT.md` Journey 2 — < 3 min to first "Coucou!").
-/// - On physical iPhone: runs 100% REAL encrypted `CoreBluetooth` GATT onboarding with the Pi 3B (`BlueZ`).
-/// - On Xcode iOS Simulator (`#if DEBUG && targetEnvironment(simulator)`): connects LIVE to `CoucouSimulator.app`.
+/// Zero-QR, Ready-Out-of-the-Box 5-step Box Setup Wizard:
+/// 1. Hold Red + Green 5 s -> auto-discover nearby `Coucou-XXXX` over Bluetooth
+/// 2. Verify 2-color LED ring duo (6 left + 6 right LEDs) -> press Green button on the box
+/// 3. Configure (or keep) 2.4 GHz Wi-Fi
+/// 4. Name the box & enroll Parent Admin (skipped if box already has an Admin -> Wi-Fi-only mode)
+/// 5. Send first test "Coucou!"
 struct BoxSetupWizardView: View {
     @Bindable var store: CoucouAppStore
     let ownerName: String
 
     @Environment(\.dismiss) private var dismiss
     @State private var step = 1
-    @State private var qrInput = ""
+
+    // Step 1: Nearby BLE discovery
+    @State private var isScanningBle = false
+    @State private var discoveredBoxes: [DiscoveredCoucouBox] = []
+
+    // Step 2: 2-color visual SAS confirmation + Green button polling
+    @State private var challenge: FfiBleHandshakeChallenge?
+    @State private var isWaitingGreenConfirm = false
+    @State private var confirmPollTask: Task<Void, Never>?
+
+    // Step 3: Wi-Fi 2.4 GHz
     @State private var currentConnectedSsid: String?
     @State private var isBoxWifiOnline = false
     @State private var showWifiChangeForm = false
     @State private var discoveredNetworks: [String] = []
     @State private var selectedWifi = ""
     @State private var wifiPassword = ""
+    @State private var wifiOnlyCompleted = false
+
+    // Step 4 & 5
     @State private var boxName = "Boîte de Léo"
     @State private var sentTestVoice = false
 
     @State private var isConnecting = false
     @State private var statusText: String?
-    @State private var showCameraScanner = false
     @State private var errorMessage: String?
 
     // Real physical iPhone CoreBluetooth + Rust encrypted BLE session
@@ -35,7 +50,6 @@ struct BoxSetupWizardView: View {
     // Simulator bridge state (DEBUG + Simulator only)
     @State private var connectedSimPort: Int?
     @State private var enrolledPeerNodeIdHex: String?
-    @State private var parsedQrSecret: String?
 
     var body: some View {
         NavigationStack {
@@ -56,270 +70,18 @@ struct BoxSetupWizardView: View {
                         .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                switch step {
-                case 1:
-                    Text("Brancher la boîte Coucou")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    Text("Branchez la boîte sur secteur. Dès que l’anneau lumineux est bleu, appuyez sur Continuer.")
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-
-                    LiveLedRingPreview(
-                        ringColor: CoucouTheme.bleBlue,
-                        centerSymbol: "powerplug.fill",
-                        caption: "L’anneau bleu indique que la boîte attend son premier réglage."
-                    )
-
-                    DisclosureGroup("L’anneau ne devient pas bleu ?") {
-                        Text("Maintenez les deux boutons Rouge et Vert ensemble pendant 5 secondes pour activer le mode réglage pendant 3 minutes.")
-                            .font(.footnote)
-                            .foregroundStyle(CoucouTheme.inkSecondary)
-                            .padding(.top, 6)
+                    switch step {
+                    case 1:
+                        stepOneDiscoverView
+                    case 2:
+                        stepTwoVerifyColorsView
+                    case 3:
+                        stepThreeWifiView
+                    case 4:
+                        stepFourNameBoxView
+                    default:
+                        stepFiveCompleteView
                     }
-                    .font(.subheadline.weight(.medium))
-
-                    Spacer()
-                    primaryButton("L’anneau est bleu — Continuer") {
-                        errorMessage = nil
-                        step = 2
-                    }
-
-                case 2:
-                    Text("Scanner le QR sous la boîte")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    Text("Retournez la boîte et scannez le QR code imprimé dessous. La connexion Bluetooth sécurisée se fait automatiquement.")
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-
-                    Button {
-                        showCameraScanner = true
-                    } label: {
-                        Label(
-                            qrInput.isEmpty ? "Ouvrir la caméra pour scanner le QR" : "QR scanné — Rescanner",
-                            systemImage: qrInput.isEmpty ? "qrcode.viewfinder" : "checkmark.circle.fill"
-                        )
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 54)
-                        .background(qrInput.isEmpty ? CoucouTheme.bleBlue : CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    DisclosureGroup("Ou coller le lien QR manuellement") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            TextField("coucou://setup/v1?ble=…", text: $qrInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption.monospaced())
-                            Button {
-                                #if canImport(UIKit)
-                                if let clip = UIPasteboard.general.string {
-                                    qrInput = clip
-                                    errorMessage = nil
-                                }
-                                #endif
-                            } label: {
-                                Label("Coller depuis le presse-papiers", systemImage: "doc.on.clipboard")
-                                    .font(.footnote.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(.top, 8)
-                    }
-                    .font(.subheadline.weight(.medium))
-
-                    if let statusText {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(statusText)
-                                .font(.footnote)
-                                .foregroundStyle(CoucouTheme.inkSecondary)
-                        }
-                    }
-
-                    Spacer()
-                    primaryButton(isConnecting ? "Connexion Bluetooth…" : "Connexion Bluetooth sécurisée") {
-                        Task { await connectBleAndScanWifi() }
-                    }
-                    .disabled(qrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
-
-                case 3:
-                    Text("Wi-Fi de la boîte")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-
-                    if let currentSsid = currentConnectedSsid, !showWifiChangeForm {
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(spacing: 12) {
-                                Image(systemName: isBoxWifiOnline ? "wifi" : "wifi.exclamationmark")
-                                    .font(.title2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 44, height: 44)
-                                    .background(
-                                        isBoxWifiOnline ? CoucouTheme.listenGreenFill : CoucouTheme.statusOffline,
-                                        in: Circle()
-                                    )
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(isBoxWifiOnline ? "Déjà connectée à « \(currentSsid) »" : "Réseau actuel : « \(currentSsid) »")
-                                        .font(.headline)
-                                        .fontDesign(.rounded)
-                                        .foregroundStyle(CoucouTheme.inkPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(isBoxWifiOnline ? "Connexion Internet vérifiée ✓" : "Connectée au Wi-Fi (accès Internet en attente)")
-                                        .font(.footnote)
-                                        .foregroundStyle(CoucouTheme.inkSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(16)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(isBoxWifiOnline ? CoucouTheme.listenGreenFill.opacity(0.45) : CoucouTheme.hairline, lineWidth: 1.5)
-                            )
-
-                            primaryButton("Continuer avec « \(currentSsid) »") {
-                                errorMessage = nil
-                                selectedWifi = currentSsid
-                                step = 4
-                            }
-
-                            Button {
-                                errorMessage = nil
-                                showWifiChangeForm = true
-                            } label: {
-                                Label("Changer de réseau Wi-Fi", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(CoucouTheme.inkPrimary)
-                                    .frame(maxWidth: .infinity, minHeight: 48)
-                                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.hairline))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else {
-                        Text("Choisissez le réseau Wi-Fi 2,4 GHz détecté par la boîte.")
-                            .foregroundStyle(CoucouTheme.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !discoveredNetworks.isEmpty {
-                            Picker("Réseau Wi-Fi", selection: $selectedWifi) {
-                                ForEach(discoveredNetworks, id: \.self) { ssid in
-                                    Text(ssid).tag(ssid)
-                                }
-                            }
-                            .pickerStyle(.inline)
-                            .frame(maxHeight: 115)
-                        }
-
-                        TextField("Nom du réseau Wi-Fi (SSID)", text: $selectedWifi)
-                            .padding(12)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                        SecureField("Mot de passe Wi-Fi (8 car. min)", text: $wifiPassword)
-                            .padding(12)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                        Text("Astuce : le Raspberry Pi 3B utilise uniquement la bande Wi-Fi 2,4 GHz.")
-                            .font(.caption)
-                            .foregroundStyle(CoucouTheme.inkTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if let statusText {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text(statusText)
-                                    .font(.footnote)
-                                    .foregroundStyle(CoucouTheme.inkSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-
-                        primaryButton(isConnecting ? "Connexion Wi-Fi…" : "Connecter la boîte au Wi-Fi") {
-                            Task { await configureWifiAndProceed() }
-                        }
-                        .disabled(selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || wifiPassword.count < 8 || isConnecting)
-                        .padding(.top, 8)
-
-                        if let currentSsid = currentConnectedSsid {
-                            Button("Annuler — Garder « \(currentSsid) »") {
-                                errorMessage = nil
-                                selectedWifi = currentSsid
-                                showWifiChangeForm = false
-                            }
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(CoucouTheme.inkSecondary)
-                            .frame(maxWidth: .infinity)
-                        }
-                    }
-
-                case 4:
-                    Text("Donner un nom à cette boîte")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    LiveLedRingPreview(
-                        ringColor: CoucouTheme.listenGreenGlyph,
-                        centerSymbol: "checkmark",
-                        caption: "« Coucou ! Je suis connectée ! »"
-                    )
-                    TextField("Ex. Boîte de Léo", text: $boxName)
-                        .padding(14)
-                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                    if let statusText {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(statusText)
-                                .font(.footnote)
-                                .foregroundStyle(CoucouTheme.inkSecondary)
-                        }
-                    }
-
-                    Spacer()
-                    primaryButton(isConnecting ? "Appairage sécurisé…" : "Valider et appairer") {
-                        Task { await finishRealOrSimEnrollment() }
-                    }
-                    .disabled(boxName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
-
-                default:
-                    Text("Envoyez votre premier coucou !")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    Text("Appuyez sur le bouton rouge pour envoyer un petit bonjour à \(boxName). Vous l’entendrez carillonner tout de suite sur la boîte.")
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-
-                    Button {
-                        Task { await sendFirstTestVoice() }
-                    } label: {
-                        Label(
-                            sentTestVoice ? "Coucou envoyé ! Appuyez sur Vert sur la boîte" : "Envoyer un coucou d’essai",
-                            systemImage: sentTestVoice ? "checkmark.circle.fill" : "mic.fill"
-                        )
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 58)
-                        .background(sentTestVoice ? CoucouTheme.listenGreenFill : CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-                    primaryButton("Terminer l’installation") {
-                        if enrolledRealBoxID == nil {
-                            store.completeBoxSetup(
-                                ownerName: ownerName,
-                                boxName: boxName,
-                                wifiSsid: selectedWifi.isEmpty ? "Wi-Fi 2,4 GHz" : selectedWifi,
-                                sentFirstTestVoice: sentTestVoice,
-                                simPort: connectedSimPort,
-                                myPeerNodeIdHex: enrolledPeerNodeIdHex
-                            )
-                        }
-                        dismiss()
-                    }
-                }
                 }
                 .padding(24)
             }
@@ -328,65 +90,518 @@ struct BoxSetupWizardView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Fermer") {
-                        Task { await bleTransport?.disconnect() }
-                        dismiss()
+                        cleanupAndDismiss()
                     }
                 }
             }
-            .sheet(isPresented: $showCameraScanner) {
-                QRCodeScannerSheet(
-                    title: "QR sous la boîte",
-                    subtitle: "Visez le QR code imprimé sous le boîtier Coucou.",
-                    expectedPrefix: "coucou://setup/v1?"
-                ) { scanned in
-                    qrInput = scanned
-                    errorMessage = nil
-                    Task { await connectBleAndScanWifi() }
+            .onDisappear {
+                confirmPollTask?.cancel()
+                bleTransport?.stopDiscovery()
+            }
+        }
+    }
+
+    // MARK: - Step 1: Hold Red + Green 5s & Nearby BLE Discovery
+
+    private var stepOneDiscoverView: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Allumer le mode réglage")
+                .font(.title2.bold())
+                .fontDesign(.rounded)
+            Text("Branchez la boîte Coucou, puis maintenez les deux boutons Rouge et Vert ensemble pendant 5 secondes jusqu’à ce que l’anneau scintille en bleu.")
+                .foregroundStyle(CoucouTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            LiveLedRingPreview(
+                ringColor: CoucouTheme.bleBlue,
+                centerSymbol: "hand.tap.fill",
+                caption: "Rouge + Vert pendant 5 s → anneau bleu scintillant (3 min)"
+            )
+
+            if isScanningBle || !discoveredBoxes.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        if isScanningBle {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(discoveredBoxes.isEmpty ? "Recherche de votre boîte Coucou à proximité…" : "Boîtes détectées à proximité :")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                    }
+
+                    ForEach(discoveredBoxes) { box in
+                        Button {
+                            Task { await connectAndStartSasHandshake(box: box) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 42, height: 42)
+                                    .background(CoucouTheme.bleBlue, in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(box.name)
+                                        .font(.headline)
+                                        .fontDesign(.rounded)
+                                        .foregroundStyle(CoucouTheme.inkPrimary)
+                                    Text("À proximité (signal \(box.rssi) dBm) — Toucher pour associer")
+                                        .font(.caption)
+                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.inkTertiary)
+                            }
+                            .padding(14)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(CoucouTheme.bleBlue.opacity(0.35), lineWidth: 1.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isConnecting)
+                    }
+                }
+            }
+
+            if let statusText {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(statusText)
+                        .font(.footnote)
+                        .foregroundStyle(CoucouTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            primaryButton(isScanningBle ? "Relancer la recherche Bluetooth" : "L’anneau scintille en bleu — Rechercher") {
+                startNearbyBleScan()
+            }
+            .disabled(isConnecting)
+
+            #if DEBUG && targetEnvironment(simulator)
+            Button {
+                Task { await connectToMacSimulator() }
+            } label: {
+                Label("Connecter au Simulateur macOS (127.0.0.1:19420)", systemImage: "desktopcomputer")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            #endif
+        }
+    }
+
+    // MARK: - Step 2: 2-Color Visual SAS + Physical Green Button Confirmation
+
+    private var stepTwoVerifyColorsView: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Vérifier les 2 couleurs")
+                .font(.title2.bold())
+                .fontDesign(.rounded)
+
+            if let ch = challenge {
+                if ch.hasExistingAdmin {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(CoucouTheme.bleBlue)
+                        Text("Boîte déjà configurée : seul le Wi-Fi pourra être modifié (vos contacts et messages restent protégés).")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(CoucouTheme.bleBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                Text("Regardez l’anneau lumineux de votre boîte. Affiche-t-il bien **\(ch.colorsLabel)** ?")
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                SasDuoLedRingPreview(
+                    leftColor: sasSwiftColor(ch.leftColor),
+                    rightColor: sasSwiftColor(ch.rightColor),
+                    label: ch.colorsLabel
+                )
+
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(CoucouTheme.listenGreenFill)
+                        .frame(width: 36, height: 36)
+                        .overlay(Image(systemName: "checkmark").font(.headline.bold()).foregroundStyle(.white))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Si les couleurs correspondent :")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                        Text("Appuyez sur le gros bouton **Vert** de la boîte pour confirmer.")
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(14)
+                .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.listenGreenFill.opacity(0.4)))
+
+                if isWaitingGreenConfirm {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(statusText ?? "En attente de l’appui sur le bouton Vert de la boîte…")
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Button("Les couleurs ne correspondent pas — Annuler") {
+                    Task { await cancelSasAndReturnToStepOne() }
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    // MARK: - Step 3: Wi-Fi 2.4 GHz Configuration
+
+    private var stepThreeWifiView: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Wi-Fi de la boîte")
+                .font(.title2.bold())
+                .fontDesign(.rounded)
+
+            if let currentSsid = currentConnectedSsid, !showWifiChangeForm {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        Image(systemName: isBoxWifiOnline ? "wifi" : "wifi.exclamationmark")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(
+                                isBoxWifiOnline ? CoucouTheme.listenGreenFill : CoucouTheme.statusOffline,
+                                in: Circle()
+                            )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(isBoxWifiOnline ? "Déjà connectée à « \(currentSsid) »" : "Réseau actuel : « \(currentSsid) »")
+                                .font(.headline)
+                                .fontDesign(.rounded)
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(isBoxWifiOnline ? "Connexion Internet vérifiée ✓" : "Connectée au Wi-Fi (accès Internet en attente)")
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(16)
+                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(isBoxWifiOnline ? CoucouTheme.listenGreenFill.opacity(0.45) : CoucouTheme.hairline, lineWidth: 1.5)
+                    )
+
+                    primaryButton(challenge?.hasExistingAdmin == true ? "Garder « \(currentSsid) » et terminer" : "Continuer avec « \(currentSsid) »") {
+                        errorMessage = nil
+                        selectedWifi = currentSsid
+                        if challenge?.hasExistingAdmin == true {
+                            Task { await finishWifiOnlyReconfiguration() }
+                        } else {
+                            step = 4
+                        }
+                    }
+
+                    Button {
+                        errorMessage = nil
+                        showWifiChangeForm = true
+                    } label: {
+                        Label("Changer de réseau Wi-Fi", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.hairline))
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text("Choisissez le réseau Wi-Fi 2,4 GHz détecté par la boîte.")
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !discoveredNetworks.isEmpty {
+                    Picker("Réseau Wi-Fi", selection: $selectedWifi) {
+                        ForEach(discoveredNetworks, id: \.self) { ssid in
+                            Text(ssid).tag(ssid)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .frame(maxHeight: 115)
+                }
+
+                TextField("Nom du réseau Wi-Fi (SSID)", text: $selectedWifi)
+                    .padding(12)
+                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                SecureField("Mot de passe Wi-Fi (8 car. min)", text: $wifiPassword)
+                    .padding(12)
+                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                Text("Astuce : le Raspberry Pi 3B utilise uniquement la bande Wi-Fi 2,4 GHz.")
+                    .font(.caption)
+                    .foregroundStyle(CoucouTheme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let statusText {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(statusText)
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                primaryButton(isConnecting ? "Connexion Wi-Fi…" : "Connecter la boîte au Wi-Fi") {
+                    Task { await configureWifiAndProceed() }
+                }
+                .disabled(selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || wifiPassword.count < 8 || isConnecting)
+                .padding(.top, 8)
+
+                if let currentSsid = currentConnectedSsid {
+                    Button("Annuler — Garder « \(currentSsid) »") {
+                        errorMessage = nil
+                        selectedWifi = currentSsid
+                        showWifiChangeForm = false
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .frame(maxWidth: .infinity)
                 }
             }
         }
     }
 
-    // MARK: - Step 2: Real CoreBluetooth BLE Handshake + 2.4 GHz Wi-Fi Scan
+    // MARK: - Step 4: Name Box & Enroll First Admin
 
-    private func connectBleAndScanWifi() async {
-        errorMessage = nil
-        let rawQr = qrInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var stepFourNameBoxView: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Donner un nom à cette boîte")
+                .font(.title2.bold())
+                .fontDesign(.rounded)
+            LiveLedRingPreview(
+                ringColor: CoucouTheme.listenGreenGlyph,
+                centerSymbol: "checkmark",
+                caption: "« Coucou ! Je suis connectée ! »"
+            )
+            TextField("Ex. Boîte de Léo", text: $boxName)
+                .padding(14)
+                .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
 
-        #if DEBUG && targetEnvironment(simulator)
-        if let parsed = SimBoxBridgeClient.parseSetupQr(rawQr) {
-            connectedSimPort = parsed.simPort
-            parsedQrSecret = parsed.secretB64
-            discoveredNetworks = ["Maison-Famille-2.4G", "Livebox-Salon"]
-            selectedWifi = discoveredNetworks[0]
-            step = 3
-            return
+            if let statusText {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(statusText)
+                        .font(.footnote)
+                        .foregroundStyle(CoucouTheme.inkSecondary)
+                }
+            }
+
+            primaryButton(isConnecting ? "Appairage sécurisé…" : "Valider et appairer") {
+                Task { await finishRealOrSimEnrollment() }
+            }
+            .disabled(boxName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
         }
-        #endif
+    }
 
+    // MARK: - Step 5: Completion / First Test Voice
+
+    private var stepFiveCompleteView: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if wifiOnlyCompleted {
+                Text("Wi-Fi mis à jour !")
+                    .font(.title2.bold())
+                    .fontDesign(.rounded)
+                LiveLedRingPreview(
+                    ringColor: CoucouTheme.listenGreenGlyph,
+                    centerSymbol: "wifi",
+                    caption: "Connectée au réseau « \(selectedWifi) »"
+                )
+                Text("La boîte est reconnectée et le Bluetooth a été coupé automatiquement. Tous vos contacts et messages sont intacts.")
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                primaryButton("Terminer") {
+                    dismiss()
+                }
+            } else {
+                Text("Envoyez votre premier coucou !")
+                    .font(.title2.bold())
+                    .fontDesign(.rounded)
+                Text("Appuyez sur le bouton rouge pour envoyer un petit bonjour à \(boxName). Vous l’entendrez carillonner tout de suite sur la boîte.")
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    Task { await sendFirstTestVoice() }
+                } label: {
+                    Label(
+                        sentTestVoice ? "Coucou envoyé ! Appuyez sur Vert sur la boîte" : "Envoyer un coucou d’essai",
+                        systemImage: sentTestVoice ? "checkmark.circle.fill" : "mic.fill"
+                    )
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .background(sentTestVoice ? CoucouTheme.listenGreenFill : CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                primaryButton("Terminer l’installation") {
+                    if enrolledRealBoxID == nil {
+                        store.completeBoxSetup(
+                            ownerName: ownerName,
+                            boxName: boxName,
+                            wifiSsid: selectedWifi.isEmpty ? "Wi-Fi 2,4 GHz" : selectedWifi,
+                            sentFirstTestVoice: sentTestVoice,
+                            simPort: connectedSimPort,
+                            myPeerNodeIdHex: enrolledPeerNodeIdHex
+                        )
+                    }
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    // MARK: - BLE Discovery & Zero-QR X25519 + 2-Color SAS Handshake
+
+    private func startNearbyBleScan() {
+        errorMessage = nil
+        discoveredBoxes = []
+        isScanningBle = true
+
+        let transport = bleTransport ?? CoreBluetoothOnboardingTransport()
+        bleTransport = transport
+        transport.startDiscovery(
+            onUpdate: { boxes in
+                Task { @MainActor in
+                    self.discoveredBoxes = boxes
+                }
+            },
+            onError: { err in
+                Task { @MainActor in
+                    self.isScanningBle = false
+                    self.errorMessage = err.localizedDescription
+                }
+            }
+        )
+    }
+
+    private func connectAndStartSasHandshake(box: DiscoveredCoucouBox) async {
+        guard let transport = bleTransport else { return }
+        errorMessage = nil
         isConnecting = true
-        statusText = "Recherche Bluetooth de la boîte…"
+        isScanningBle = false
+        statusText = "Connexion Bluetooth sécurisée à « \(box.name) »…"
+
+        do {
+            try await transport.connect(to: box.id)
+            let session = try CoucouBleClientSession()
+
+            statusText = "Échange cryptographique X25519 en cours…"
+            let reply = try await transport.sendFrame(session.clientHelloBytes())
+            let hsChallenge = try session.processServerHello(reply: reply)
+
+            bleSession = session
+            challenge = hsChallenge
+            if !hsChallenge.boxName.isEmpty {
+                boxName = hsChallenge.boxName
+            }
+            isConnecting = false
+            statusText = nil
+            step = 2
+            beginPollingPhysicalGreenConfirmation()
+        } catch {
+            isConnecting = false
+            statusText = nil
+            await transport.disconnect()
+            bleTransport = nil
+            bleSession = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func beginPollingPhysicalGreenConfirmation() {
+        confirmPollTask?.cancel()
+        isWaitingGreenConfirm = true
+        statusText = "En attente de l’appui sur le bouton Vert de la boîte…"
+
+        confirmPollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                guard let session = bleSession, let transport = bleTransport else {
+                    isWaitingGreenConfirm = false
+                    return
+                }
+                do {
+                    let pollReq = try session.encryptCheckConfirmation()
+                    let pollReply = try await transport.sendFrame(pollReq)
+                    let status = try session.decryptCheckConfirmation(reply: pollReply)
+
+                    switch status {
+                    case .pending:
+                        try? await Task.sleep(for: .milliseconds(450))
+                    case .accepted:
+                        isWaitingGreenConfirm = false
+                        await scanWifiAfterConfirmation()
+                        return
+                    case .rejected(let reason):
+                        isWaitingGreenConfirm = false
+                        statusText = nil
+                        errorMessage = reason
+                        await transport.disconnect()
+                        bleTransport = nil
+                        bleSession = nil
+                        challenge = nil
+                        step = 1
+                        return
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        isWaitingGreenConfirm = false
+                        statusText = nil
+                        errorMessage = error.localizedDescription
+                        await transport.disconnect()
+                        bleTransport = nil
+                        bleSession = nil
+                        challenge = nil
+                        step = 1
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    private func scanWifiAfterConfirmation() async {
+        guard let session = bleSession, let transport = bleTransport else { return }
+        isConnecting = true
+        statusText = "Couleurs confirmées ✓ Scan des réseaux Wi-Fi 2,4 GHz…"
         defer {
             isConnecting = false
             statusText = nil
         }
-
         do {
-            let session = try CoucouBleClientSession(setupQrUri: rawQr)
-            let transport = CoreBluetoothOnboardingTransport()
-            try await transport.connect(bleName: session.bleName())
-
-            statusText = "Authentification cryptographique du QR…"
-            let helloReply = try await transport.sendFrame(session.clientHelloBytes())
-            try session.verifyHelloReply(reply: helloReply)
-
-            statusText = "Scan des réseaux Wi-Fi 2,4 GHz par la boîte…"
             let scanReq = try session.encryptScanWifi()
             let scanReply = try await transport.sendFrame(scanReq)
             let scan = try session.decryptWifiScan(reply: scanReply)
 
-            bleSession = session
-            bleTransport = transport
             currentConnectedSsid = scan.currentSsid
             isBoxWifiOnline = scan.isOnline
             showWifiChangeForm = (scan.currentSsid == nil)
@@ -398,12 +613,40 @@ struct BoxSetupWizardView: View {
             }
             step = 3
         } catch {
-            await bleTransport?.disconnect()
-            bleTransport = nil
-            bleSession = nil
             errorMessage = error.localizedDescription
         }
     }
+
+    private func cancelSasAndReturnToStepOne() async {
+        confirmPollTask?.cancel()
+        isWaitingGreenConfirm = false
+        statusText = nil
+        await bleTransport?.disconnect()
+        bleTransport = nil
+        bleSession = nil
+        challenge = nil
+        step = 1
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private func connectToMacSimulator() async {
+        errorMessage = nil
+        do {
+            let st = try await SimBoxBridgeClient.fetchStatus(port: 19420)
+            if st.ble_advertising != true {
+                errorMessage = "Cliquez d’abord sur « Simuler Rouge + Vert 5 s (BLE) » dans CoucouSimulator.app."
+                return
+            }
+            connectedSimPort = 19420
+            boxName = st.box_name
+            discoveredNetworks = ["Maison-Famille-2.4G", "Livebox-Salon"]
+            selectedWifi = discoveredNetworks[0]
+            step = 3
+        } catch {
+            errorMessage = "CoucouSimulator.app introuvable sur 127.0.0.1:19420 : \(error.localizedDescription)"
+        }
+    }
+    #endif
 
     // MARK: - Step 3: Encrypted Wi-Fi Configuration over BLE
 
@@ -412,13 +655,12 @@ struct BoxSetupWizardView: View {
         let ssid = selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines)
 
         #if DEBUG && targetEnvironment(simulator)
-        if let port = connectedSimPort, let secret = parsedQrSecret {
+        if let port = connectedSimPort {
             isConnecting = true
             defer { isConnecting = false }
             do {
                 let res = try await SimBoxBridgeClient.enroll(
                     port: port,
-                    qrSecretB64: secret,
                     adminName: ownerName,
                     wifiSsid: ssid,
                     wifiPass: wifiPassword,
@@ -435,7 +677,7 @@ struct BoxSetupWizardView: View {
         #endif
 
         guard let session = bleSession, let transport = bleTransport else {
-            errorMessage = "Session Bluetooth interrompue. Revenez à l’étape précédente."
+            errorMessage = "Session Bluetooth interrompue. Revenez à l’étape 1."
             return
         }
 
@@ -451,10 +693,28 @@ struct BoxSetupWizardView: View {
             let reply = try await transport.sendFrame(req)
             let connectedSsid = try session.decryptWifiConfigured(reply: reply)
             selectedWifi = connectedSsid
-            step = 4
+
+            if challenge?.hasExistingAdmin == true {
+                await finishWifiOnlyReconfiguration()
+            } else {
+                step = 4
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func finishWifiOnlyReconfiguration() async {
+        if let session = bleSession, let transport = bleTransport {
+            if let finReq = try? session.encryptFinishSetup() {
+                _ = try? await transport.sendFrame(finReq)
+            }
+            await transport.disconnect()
+        }
+        bleTransport = nil
+        bleSession = nil
+        wifiOnlyCompleted = true
+        step = 5
     }
 
     // MARK: - Step 4: Admin Enrollment + FinishSetup over BLE -> iroh Handoff
@@ -524,6 +784,22 @@ struct BoxSetupWizardView: View {
         sentTestVoice = true
     }
 
+    private func cleanupAndDismiss() {
+        confirmPollTask?.cancel()
+        Task { await bleTransport?.disconnect() }
+        dismiss()
+    }
+
+    private func sasSwiftColor(_ c: FfiSasColor) -> Color {
+        switch c {
+        case .red: Color(red: 0.92, green: 0.16, blue: 0.14)
+        case .yellow: Color(red: 0.95, green: 0.74, blue: 0.05)
+        case .green: Color(red: 0.10, green: 0.74, blue: 0.28)
+        case .blue: Color(red: 0.12, green: 0.44, blue: 0.96)
+        case .purple: Color(red: 0.62, green: 0.20, blue: 0.92)
+        }
+    }
+
     private func primaryButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
@@ -534,5 +810,52 @@ struct BoxSetupWizardView: View {
                 .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Visual 12-LED ring preview showing the exact 2-color SAS split (6 left + 6 right LEDs).
+private struct SasDuoLedRingPreview: View {
+    let leftColor: Color
+    let rightColor: Color
+    let label: String
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(CoucouTheme.surface)
+                    .frame(width: 144, height: 144)
+                    .shadow(color: .black.opacity(0.06), radius: 10, y: 4)
+
+                ForEach(0..<12, id: \.self) { i in
+                    let isRight = i < 6
+                    Circle()
+                        .fill(isRight ? rightColor : leftColor)
+                        .frame(width: 15, height: 15)
+                        .shadow(color: (isRight ? rightColor : leftColor).opacity(0.45), radius: 4)
+                        .offset(y: -54)
+                        .rotationEffect(.degrees(Double(i) * 30.0 + 15.0))
+                }
+
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle().fill(leftColor).frame(width: 14, height: 14)
+                        Circle().fill(rightColor).frame(width: 14, height: 14)
+                    }
+                    Text(label)
+                        .font(.caption.bold())
+                        .fontDesign(.rounded)
+                        .foregroundStyle(CoucouTheme.inkPrimary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(width: 82)
+            }
+            Text("6 LEDs d’un côté, 6 LEDs de l’autre")
+                .font(.caption)
+                .foregroundStyle(CoucouTheme.inkSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .background(CoucouTheme.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }

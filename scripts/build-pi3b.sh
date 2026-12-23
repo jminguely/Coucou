@@ -3,6 +3,7 @@
 # and assembles a ready-to-copy deployment bundle in `dist/pi3b/`.
 
 set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT_DIR}"

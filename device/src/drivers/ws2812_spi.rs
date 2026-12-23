@@ -59,19 +59,33 @@ pub fn encode_ws2812_byte_3bit(byte: u8) -> [u8; 3] {
     ]
 }
 
-/// Renders a semantic `LedPattern` at animation phase `frame_idx` into 12 RGB pixels.
+fn scale_rgb(rgb: [u8; 3], factor: f64) -> [u8; 3] {
+    let f = factor.clamp(0.0, 1.0);
+    [
+        (f64::from(rgb[0]) * f).round() as u8,
+        (f64::from(rgb[1]) * f).round() as u8,
+        (f64::from(rgb[2]) * f).round() as u8,
+    ]
+}
+
+/// Renders a semantic `LedPattern` at animation phase `frame_idx` (100 ms ticks) into 12 RGB pixels.
 pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3]; NUM_LEDS] {
     let mut pixels = [[0u8; 3]; NUM_LEDS];
+    let t = (frame_idx as f64) * 0.1; // seconds at 10 Hz tick rate
+
     match pattern {
         LedPattern::Off => {}
         LedPattern::IdleOnline => {
             // Calm soft green breathing dot at 12 o'clock
-            pixels[0] = [0x18, 0xD8, 0x48];
+            let pulse = 0.55 + 0.45 * (t * 1.4).sin();
+            pixels[0] = scale_rgb([0x18, 0xD8, 0x48], pulse);
         }
         LedPattern::IdleOfflineAmber => {
             // Gentle amber quarter ring (non-anxious offline indicator)
+            let pulse = 0.65 + 0.35 * (t * 1.2).sin();
+            let amber = scale_rgb([0xFF, 0x80, 0x00], pulse);
             for i in [0, 3, 6, 9] {
-                pixels[i] = [0xFF, 0x80, 0x00];
+                pixels[i] = amber;
             }
         }
         LedPattern::UnreadPulse { color } | LedPattern::NfcPairingPulse { color } => {
@@ -91,6 +105,10 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
         }
         LedPattern::CardSelected { color } => {
             pixels.fill(color.led_rgb());
+        }
+        LedPattern::ColorPreview { color, fade_pct } => {
+            let rgb = scale_rgb(color.led_rgb(), f64::from(fade_pct.min(100)) / 100.0);
+            pixels.fill(rgb);
         }
         LedPattern::RecordingRed => {
             let rgb = ContactColor::Coquelicot.led_rgb();
@@ -114,7 +132,61 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
             }
         }
         LedPattern::BleOnboardingBlue => {
-            pixels.fill([0x18, 0x70, 0xFF]);
+            // Subtle organic twinkling blue breathing: each of the 12 LEDs fades independently
+            // with incommensurate phases & gentle drift so the ring shimmers softly like blue stars.
+            const PHASES: [f64; NUM_LEDS] = [
+                0.00, 2.31, 4.72, 1.18, 5.44, 3.09, 0.77, 4.15, 2.68, 5.91, 1.62, 3.84,
+            ];
+            const SPEEDS: [f64; NUM_LEDS] = [
+                1.15, 1.47, 0.93, 1.31, 1.07, 1.59, 0.89, 1.41, 1.23, 0.97, 1.53, 1.11,
+            ];
+            let global_breath = 0.72 + 0.28 * (t * 0.85).sin();
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let wave = 0.5 + 0.5 * (t * SPEEDS[i] + PHASES[i]).sin();
+                // Smooth squared curve gives gentle highlights that fade softly into deep blue
+                let twinkle = 0.14 + 0.86 * (wave * wave);
+                let level = twinkle * global_breath;
+                // Slightly warmer cyan tint at peak brightness, deeper cobalt at trough
+                let r = (14.0 * level).round() as u8;
+                let g = ((42.0 + 78.0 * wave) * level).round() as u8;
+                let b = (255.0 * (0.20 + 0.80 * level)).round().min(255.0) as u8;
+                *px = [r, g, b];
+            }
+        }
+        LedPattern::BleConfirmDuo { left, right } => {
+            // Split ring cleanly into two halves (6 LEDs left + 6 LEDs right) with gentle pulse.
+            let pulse = 0.72 + 0.28 * (t * 2.4).sin();
+            let left_rgb = scale_rgb(left.led_rgb(), pulse);
+            let right_rgb = scale_rgb(right.led_rgb(), pulse);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                *px = if i < NUM_LEDS / 2 {
+                    right_rgb
+                } else {
+                    left_rgb
+                };
+            }
+        }
+        LedPattern::FactoryResetHold { progress_leds } => {
+            let lit = usize::from(progress_leds).min(NUM_LEDS);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                if i < lit {
+                    *px = [0xFF, 0x18, 0x10];
+                } else {
+                    *px = [0x24, 0x06, 0x04];
+                }
+            }
+        }
+        LedPattern::FactoryResetConfirm { matched_steps } => {
+            let pulse = 0.35 + 0.65 * (t * 5.0).sin().abs();
+            let warning_red = scale_rgb([0xFF, 0x18, 0x10], pulse);
+            let confirmed_leds = usize::from(matched_steps.min(4)) * 3;
+            for (i, px) in pixels.iter_mut().enumerate() {
+                if i < confirmed_leds {
+                    *px = [0xF8, 0xF7, 0xF4]; // crisp Swiss Ivory progress quarter per correct key
+                } else {
+                    *px = warning_red;
+                }
+            }
         }
     }
     pixels
@@ -157,6 +229,7 @@ impl LedRingHal for LinuxWs2812Spi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coucou_core::ble::SasColor;
 
     #[test]
     fn ws2812_byte_encoding_matches_3bit_spi_timings() {
@@ -174,5 +247,25 @@ mod tests {
         // Requesting 100% MUST produce the exact same bytes as 40% to protect the 2.5A PSU!
         assert_eq!(capped_40, requested_100);
         assert_eq!(capped_40.len(), RESET_BYTES * 2 + NUM_LEDS * 9);
+    }
+
+    #[test]
+    fn ble_twinkle_and_sas_duo_render_distinct_pixels() {
+        let f0 = render_pattern_pixels(LedPattern::BleOnboardingBlue, 0);
+        let f7 = render_pattern_pixels(LedPattern::BleOnboardingBlue, 7);
+        // Independent phases mean LEDs vary across the ring and evolve over time
+        assert_ne!(f0[0], f0[1]);
+        assert_ne!(f0, f7);
+
+        let duo = render_pattern_pixels(
+            LedPattern::BleConfirmDuo {
+                left: SasColor::Blue,
+                right: SasColor::Yellow,
+            },
+            0,
+        );
+        assert_eq!(duo[0], duo[5]);
+        assert_eq!(duo[6], duo[11]);
+        assert_ne!(duo[0], duo[6]);
     }
 }

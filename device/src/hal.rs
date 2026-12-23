@@ -1,9 +1,9 @@
 //! Hardware Abstraction Layer (HAL) traits for Coucou Box.
 //!
-//! Real Pi 3B drivers (`rppal`, `alsa`, `bluer`, `NetworkManager`) and macOS
+//! Real Pi 3B drivers (`rppal`, `alsa`, `zbus`, `NetworkManager`) and macOS
 //! simulator / deterministic unit-test mocks both implement these exact traits.
 
-use coucou_core::protocol::ContactColor;
+use coucou_core::{ble::SasColor, protocol::ContactColor};
 
 /// Semantic LED animations mapped onto the 12× WS2812B SPI ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,11 +13,20 @@ pub enum LedPattern {
     IdleOfflineAmber,
     UnreadPulse { color: ContactColor },
     CardSelected { color: ContactColor },
+    /// 4-second live color preview from parent app with smooth fade-out (`fade_pct`: 0..=100).
+    ColorPreview { color: ContactColor, fade_pct: u8 },
     RecordingRed,
     SentConfirm,
     PlayingGreen { color: ContactColor },
+    /// Subtle asynchronous twinkling blue breathing while awaiting BLE connection.
     BleOnboardingBlue,
+    /// Visual 2-color SAS confirmation (6 left LEDs + 6 right LEDs) awaiting physical Green press.
+    BleConfirmDuo { left: SasColor, right: SasColor },
     NfcPairingPulse { color: ContactColor },
+    /// Progressive red warning gauge while holding Red + Green from 6 s to 15 s.
+    FactoryResetHold { progress_leds: u8 },
+    /// Pulsing red awaiting the exact `Red -> Green -> Green -> Red` sequence (`0..=4` matched).
+    FactoryResetConfirm { matched_steps: u8 },
 }
 
 /// Pre-recorded French system voice prompts (zero robotic TTS).

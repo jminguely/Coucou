@@ -5,20 +5,19 @@
 //! - `coucou-device --self-test` (runs full on-device crypto/WAL/iroh/OTA/Wi-Fi self-test on bare Pi 3B)
 //! - `coucou-device --bench-mode --data-dir /tmp/coucou-bench` (interactive SSH bench simulating missing buttons/NFC/LED/audio)
 //! - `coucou-device --ota-guard <app_dir>` (systemd `ExecStartPre` rollback guard)
-//! - `coucou-device --print-setup-qr --data-dir /data` (persists & prints underside QR URI)
+//! - `coucou-device --print-id --data-dir /data` (prints public BLE Name & NodeId)
 //! - `coucou-device --hw-test leds|nfc|buttons|wifi` (matches `hardware/WIRING.md` bring-up checklist)
 //! - `coucou-device --data-dir /data` (runs the embedded daemon)
 
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use coucou_core::{
-    ble::BoxSetupQr,
-    storage::{CoucouStore, write_file_atomic},
+use coucou_core::storage::CoucouStore;
+use coucou_device::{
+    daemon::{box_ble_name, read_hardware_serial},
+    ota_guard::run_ota_guard,
 };
-use coucou_device::{daemon::read_hardware_serial, ota_guard::run_ota_guard};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -92,14 +91,14 @@ fn main() -> ExitCode {
         };
     }
 
-    if args.iter().any(|a| a == "--print-setup-qr") {
+    if args.iter().any(|a| a == "--print-id") {
         let data_dir = args
             .iter()
             .position(|a| a == "--data-dir")
             .and_then(|pos| args.get(pos + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data"));
-        return print_or_create_setup_qr(&data_dir);
+        return print_box_id(&data_dir);
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--assign-nfc") {
@@ -146,7 +145,7 @@ fn main() -> ExitCode {
          \x20 coucou-device --self-test\n\
          \x20 coucou-device --bench-mode --data-dir /tmp/coucou-bench\n\
          \x20 coucou-device --ota-guard /data/app\n\
-         \x20 coucou-device --print-setup-qr --data-dir /data\n\
+         \x20 coucou-device --print-id --data-dir /data\n\
          \x20 coucou-device --hw-test leds|nfc|buttons|wifi\n\
          \x20 coucou-device --data-dir /data",
         env!("CARGO_PKG_VERSION")
@@ -154,8 +153,8 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Generates (once) or reloads `/data/identity/setup_qr.secret` and prints the underside QR URI.
-fn print_or_create_setup_qr(data_dir: &PathBuf) -> ExitCode {
+/// Prints the public BLE advertising name (`Coucou-XXXX`) and Ed25519 NodeId for this box.
+fn print_box_id(data_dir: &PathBuf) -> ExitCode {
     let serial = read_hardware_serial();
     let (_store, identity) = match CoucouStore::open(data_dir, &serial, None) {
         Ok(v) => v,
@@ -164,35 +163,10 @@ fn print_or_create_setup_qr(data_dir: &PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let secret_path = data_dir.join("identity/setup_qr.secret");
-    let secret: [u8; 16] = if secret_path.exists() {
-        match fs::read(&secret_path).ok().and_then(|b| b.try_into().ok()) {
-            Some(s) => s,
-            None => {
-                eprintln!("Corrupt setup_qr.secret at {}", secret_path.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
-        let fresh = BoxSetupQr::generate(format!("Coucou-{short}"), &identity);
-        if let Err(e) = write_file_atomic(&secret_path, &fresh.secret) {
-            eprintln!("Failed to save setup_qr.secret: {e}");
-            return ExitCode::FAILURE;
-        }
-        fresh.secret
-    };
-
-    let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
-    let qr = BoxSetupQr {
-        ble_name: format!("Coucou-{short}"),
-        box_x25519_pk: identity.x25519_public_bytes(),
-        secret,
-    };
-    println!("=== Coucou Box Setup QR (stick underneath Teko 215P.5) ===");
-    println!("BLE Name : {}", qr.ble_name);
+    println!("=== Coucou Box Public Identity ===");
+    println!("BLE Name : {}", box_ble_name(&identity));
     println!("NodeId   : {}", identity.node_id_hex());
-    println!("QR URI   : {}", qr.to_uri());
+    println!("Pairing  : Hold Red + Green 5s -> select in Coucou iOS app -> verify 2 colors & press Green");
     ExitCode::SUCCESS
 }
 

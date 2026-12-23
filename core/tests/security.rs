@@ -9,7 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use coucou_core::{
     CoucouError, Result,
-    ble::{BLE_LOCKOUT_SECS, BleHandshakeGate, BoxSetupQr, MAX_BLE_FAILED_ATTEMPTS, initiate_ble_handshake},
+    ble::{
+        BLE_LOCKOUT_SECS, BleClientHandshake, BleCommand, BleHandshakeGate,
+        MAX_BLE_FAILED_ATTEMPTS,
+    },
     crypto::{DeviceIdentity, DeviceKind, VoiceEnvelope, VoicePayload},
     ota::OtaManifest,
     protocol::{AdminCommand, BoxSettings, ContactColor, InvitePayload, PeerRole, WireFrame},
@@ -262,35 +265,48 @@ fn sec05_expired_and_reused_invites_rejected() -> Result<()> {
     Ok(())
 }
 
-/// SEC-07: Neighbor BLE brute-force without physical QR secret triggers rate-limit lockout.
+/// SEC-07: Neighbor BLE pairing attempts without physical Green confirmation
+/// are blocked from privileged commands and trigger a 60 s lockout after 5 rejections/timeouts.
 #[test]
-fn sec07_ble_neighbor_wrong_secret_triggers_lockout() -> Result<()> {
+fn sec07_ble_neighbor_without_physical_confirm_triggers_lockout() -> Result<()> {
     let box_id = DeviceIdentity::generate();
-    let real_qr = BoxSetupQr::generate("Coucou-9999", &box_id);
-    let fake_qr = BoxSetupQr {
-        ble_name: real_qr.ble_name.clone(),
-        box_x25519_pk: real_qr.box_x25519_pk,
-        secret: [0xFFu8; 16], // neighbor guesses wrong QR secret
-    };
-
-    let mut gate = BleHandshakeGate::new(&box_id, real_qr.secret);
-    let (bad_hello, _) = initiate_ble_handshake(&fake_qr)?;
+    let mut gate = BleHandshakeGate::new(&box_id);
 
     let now = 5_000;
     for _ in 0..MAX_BLE_FAILED_ATTEMPTS {
-        let err = gate.accept_hello(&bad_hello, now);
-        assert!(matches!(err, Err(CoucouError::Unauthorized(_))));
+        let (client_hs, hello) = BleClientHandshake::start()?;
+        let (reply, mut box_sess, box_sas) = gate.accept_hello(&hello, "Boîte", false, now)?;
+        let mut phone_res = client_hs.finish(&reply)?;
+        assert_eq!(box_sas, phone_res.sas);
+        assert_ne!(box_sas.left, box_sas.right);
+
+        // Neighbor tries to bypass physical Green button and call ConfigureWifi directly -> BLOCKED!
+        let wifi_wire = phone_res.session.encrypt_payload(&BleCommand::ConfigureWifi {
+            ssid: "EvilAP".into(),
+            passphrase: "hack".into(),
+        })?;
+        let decoded: BleCommand = box_sess.decrypt_payload(&wifi_wire)?;
+        assert!(matches!(
+            box_sess.ensure_confirmed_for(&decoded),
+            Err(CoucouError::Unauthorized(_))
+        ));
+
+        // Box rejects/times out unconfirmed pairing -> increments failure streak.
+        gate.record_failure(now);
     }
 
-    // Even a valid QR hello is temporarily blocked during the 60 s lockout window!
-    let (good_hello, _) = initiate_ble_handshake(&real_qr)?;
+    // Even a fresh hello is temporarily blocked during the 60 s lockout window!
+    let (_hs2, fresh_hello) = BleClientHandshake::start()?;
     assert!(matches!(
-        gate.accept_hello(&good_hello, now + 10),
+        gate.accept_hello(&fresh_hello, "Boîte", false, now + 10),
         Err(CoucouError::RateLimited { .. })
     ));
 
-    // After lockout expires, valid QR succeeds cleanly.
-    assert!(gate.accept_hello(&good_hello, now + BLE_LOCKOUT_SECS + 1).is_ok());
+    // After lockout expires, handshake succeeds cleanly again.
+    assert!(
+        gate.accept_hello(&fresh_hello, "Boîte", false, now + BLE_LOCKOUT_SECS + 1)
+            .is_ok()
+    );
     Ok(())
 }
 

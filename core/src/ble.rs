@@ -1,20 +1,22 @@
-//! Encrypted BLE GATT onboarding protocol with physical QR secret authentication
-//! and anti-neighbor rate limiting (5 failures -> 60 s lockout).
+//! Encrypted BLE GATT onboarding protocol (v2 — Zero-QR, Ready-Out-of-the-Box):
+//! - Ephemeral X25519 key exchange + Ed25519 server identity signature
+//! - Visual 2-Color Short Authentication String (SAS) on the 12-LED ring (6 + 6 LEDs, 20 distinct duos)
+//! - Mandatory physical Green button confirmation on the Coucou box (30 s timeout)
+//! - Anti-neighbor rate limiting (5 rejected/failed handshakes -> 60 s lockout)
+//! - End-to-end XChaCha20-Poly1305 encrypted command channel with monotonic anti-replay counters
 //!
 //! Used identically over BlueZ GATT on Raspberry Pi 3B and over the
 //! `#if DEBUG && targetEnvironment(simulator)` local loopback in Xcode.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit},
 };
-use hmac::{Hmac, Mac};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -23,90 +25,143 @@ use crate::{
     crypto::{DeviceIdentity, PeerIdentityCard, derive_key},
 };
 
-type HmacSha256 = Hmac<Sha256>;
+/// BLE onboarding protocol version (v2 = zero-QR X25519 + 2-color SAS + physical Green confirm).
+pub const BLE_PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum BLE GATT frame payload size (4 KiB).
 pub const MAX_BLE_FRAME_BYTES: usize = 4096;
 
-/// Max consecutive failed BLE handshakes before triggering lockout.
+/// Max consecutive failed or rejected BLE handshakes before triggering lockout.
 pub const MAX_BLE_FAILED_ATTEMPTS: u32 = 5;
 
 /// Lockout duration after `MAX_BLE_FAILED_ATTEMPTS` failures (seconds).
 pub const BLE_LOCKOUT_SECS: i64 = 60;
 
-const DOMAIN_BLE_SESSION: &[u8] = b"coucou-v1-ble-session";
+/// Maximum time the user has to verify the 2-color SAS and press Green on the box (seconds).
+pub const BLE_CONFIRM_TIMEOUT_SECS: i64 = 30;
 
-/// Physical QR payload printed on the underside of each Coucou box.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoxSetupQr {
-    pub ble_name: String,
-    pub box_x25519_pk: [u8; 32],
-    pub secret: [u8; 16],
+const DOMAIN_BLE_SESSION: &[u8] = b"coucou-v2-ble-session";
+const DOMAIN_BLE_SERVER_HELLO: &[u8] = b"coucou-v2-ble-server-hello";
+const DOMAIN_BLE_SAS: &[u8] = b"coucou-v2-ble-sas";
+
+/// 5 ultra-distinct LED colors engineered for zero visual confusion through diffused acrylic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SasColor {
+    Red,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
 }
 
-impl BoxSetupQr {
-    pub fn generate(ble_name: impl Into<String>, box_identity: &DeviceIdentity) -> Self {
-        let mut secret = [0u8; 16];
-        OsRng.fill_bytes(&mut secret);
+impl SasColor {
+    pub const ALL: [Self; 5] = [
+        Self::Red,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+        }
+    }
+
+    pub const fn french_name(self) -> &'static str {
+        match self {
+            Self::Red => "Rouge",
+            Self::Yellow => "Jaune",
+            Self::Green => "Vert",
+            Self::Blue => "Bleu",
+            Self::Purple => "Violet",
+        }
+    }
+
+    pub const fn led_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [0xFF, 0x18, 0x18],
+            Self::Yellow => [0xFF, 0xC8, 0x00],
+            Self::Green => [0x10, 0xE8, 0x38],
+            Self::Blue => [0x18, 0x70, 0xFF],
+            Self::Purple => [0xA8, 0x28, 0xFF],
+        }
+    }
+
+    const fn from_idx(idx: u8) -> Self {
+        match idx % 5 {
+            0 => Self::Red,
+            1 => Self::Yellow,
+            2 => Self::Green,
+            3 => Self::Blue,
+            _ => Self::Purple,
+        }
+    }
+}
+
+/// Visual 2-color verification duo displayed on the 12-LED ring (6 left + 6 right)
+/// and on the parent's iPhone screen. Always guaranteed `left != right` (20 distinct duos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SasColorDuo {
+    pub left: SasColor,
+    pub right: SasColor,
+}
+
+impl SasColorDuo {
+    pub fn derive(
+        phone_eph_pk: &[u8; 32],
+        box_eph_pk: &[u8; 32],
+        box_node_id: &[u8; 32],
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN_BLE_SAS);
+        hasher.update(phone_eph_pk);
+        hasher.update(box_eph_pk);
+        hasher.update(box_node_id);
+        let digest = hasher.finalize();
+        let left_idx = digest[0] % 5;
+        let offset = 1 + (digest[1] % 4);
+        let right_idx = (left_idx + offset) % 5;
         Self {
-            ble_name: ble_name.into(),
-            box_x25519_pk: box_identity.x25519_public_bytes(),
-            secret,
+            left: SasColor::from_idx(left_idx),
+            right: SasColor::from_idx(right_idx),
         }
     }
 
-    pub fn to_uri(&self) -> String {
-        format!(
-            "coucou://setup/v1?ble={}&pk={}&secret={}",
-            self.ble_name,
-            URL_SAFE_NO_PAD.encode(self.box_x25519_pk),
-            URL_SAFE_NO_PAD.encode(self.secret),
-        )
-    }
-
-    pub fn from_uri(uri: &str) -> Result<Self> {
-        let query = uri
-            .strip_prefix("coucou://setup/v1?")
-            .ok_or_else(|| CoucouError::Protocol("invalid setup QR prefix".into()))?;
-        let mut ble_name = None;
-        let mut pk_raw = None;
-        let mut secret_raw = None;
-        for part in query.split('&') {
-            if let Some((k, v)) = part.split_once('=') {
-                match k {
-                    "ble" => ble_name = Some(v.to_string()),
-                    "pk" => pk_raw = Some(v),
-                    "secret" => secret_raw = Some(v),
-                    _ => {}
-                }
-            }
-        }
-        let ble_name = ble_name.ok_or_else(|| CoucouError::Protocol("missing ble name".into()))?;
-        let pk_bytes = URL_SAFE_NO_PAD
-            .decode(pk_raw.ok_or_else(|| CoucouError::Protocol("missing box pk".into()))?)
-            .map_err(|e| CoucouError::Protocol(format!("invalid pk b64: {e}")))?;
-        let secret_bytes = URL_SAFE_NO_PAD
-            .decode(secret_raw.ok_or_else(|| CoucouError::Protocol("missing secret".into()))?)
-            .map_err(|e| CoucouError::Protocol(format!("invalid secret b64: {e}")))?;
-        let box_x25519_pk: [u8; 32] = pk_bytes
-            .try_into()
-            .map_err(|_| CoucouError::Protocol("invalid box pk length".into()))?;
-        let secret: [u8; 16] = secret_bytes
-            .try_into()
-            .map_err(|_| CoucouError::Protocol("invalid secret length".into()))?;
-        Ok(Self {
-            ble_name,
-            box_x25519_pk,
-            secret,
-        })
+    pub fn french_label(self) -> String {
+        format!("{} & {}", self.left.french_name(), self.right.french_name())
     }
 }
 
-/// Unencrypted initial client hello authenticating against the physical box QR secret.
+/// Unencrypted initial client hello carrying a fresh ephemeral X25519 public key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BleClientHello {
+    pub protocol_version: u8,
     pub phone_ephemeral_pk: [u8; 32],
-    pub proof_hmac: [u8; 32],
+}
+
+/// Box response to `BleClientHello` proving identity ownership and providing ephemeral X25519 key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleServerHello {
+    pub protocol_version: u8,
+    pub box_ephemeral_pk: [u8; 32],
+    pub box_node_id: [u8; 32],
+    pub box_name: String,
+    pub has_existing_admin: bool,
+    pub signature: Vec<u8>,
+}
+
+/// Wire reply to `BleClientHello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BleHandshakeReply {
+    Challenge(BleServerHello),
+    Rejected { reason: String },
+    RateLimited { retry_after_secs: u64 },
 }
 
 /// Encrypted envelope exchanged after the BLE handshake succeeds.
@@ -127,6 +182,8 @@ pub struct WifiNetworkInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BleCommand {
+    /// Polls whether the physical Green button has been pressed on the box to confirm the 2-color SAS.
+    CheckConfirmation,
     ScanWifi,
     ConfigureWifi {
         ssid: String,
@@ -141,6 +198,9 @@ pub enum BleCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BleResponse {
+    ConfirmationPending,
+    ConfirmationAccepted,
+    ConfirmationRejected { reason: String },
     WifiList {
         #[serde(default)]
         current_ssid: Option<String>,
@@ -160,14 +220,26 @@ pub enum BleResponse {
 }
 
 /// Established encrypted BLE session shared by both phone (client) and box (server).
+///
+/// On the box side, `confirmed` starts as `false` and MUST be flipped to `true` ONLY when
+/// the user physically presses the Green arcade button after verifying the 2-color SAS.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct BleSession {
     key: [u8; 32],
     tx_counter: u64,
     rx_counter: u64,
+    confirmed: bool,
 }
 
 impl BleSession {
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    pub fn mark_confirmed(&mut self) {
+        self.confirmed = true;
+    }
+
     pub fn encrypt_payload<T: Serialize>(&mut self, value: &T) -> Result<Vec<u8>> {
         let mut plaintext = Vec::new();
         ciborium::into_writer(value, &mut plaintext)
@@ -225,62 +297,143 @@ impl BleSession {
         ciborium::from_reader(plaintext.as_slice())
             .map_err(|e| CoucouError::Protocol(format!("ble payload decode: {e}")))
     }
+
+    /// Server-side security guard: blocks every privileged command until physical Green press.
+    pub fn ensure_confirmed_for(&self, cmd: &BleCommand) -> Result<()> {
+        if self.confirmed || matches!(cmd, BleCommand::CheckConfirmation) {
+            return Ok(());
+        }
+        Err(CoucouError::Unauthorized(
+            "Appuyez d'abord sur le bouton Vert de la boîte pour confirmer les couleurs.".into(),
+        ))
+    }
 }
 
-/// Phone-side handshake initiator from a scanned `BoxSetupQr`.
-pub fn initiate_ble_handshake(qr: &BoxSetupQr) -> Result<(Vec<u8>, BleSession)> {
-    let mut eph_bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut eph_bytes);
-    let eph_sk = X25519StaticSecret::from(eph_bytes);
-    eph_bytes.zeroize();
-    let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+/// Phone-side ephemeral BLE handshake state.
+pub struct BleClientHandshake {
+    eph_sk: X25519StaticSecret,
+    eph_pk: [u8; 32],
+}
 
-    let proof_hmac = compute_qr_proof(&qr.secret, &eph_pk, &qr.box_x25519_pk)?;
-    let shared = eph_sk.diffie_hellman(&X25519PublicKey::from(qr.box_x25519_pk));
-    let key = derive_key(shared.as_bytes(), &qr.secret, DOMAIN_BLE_SESSION)?;
+/// Result returned to the phone after verifying `BleServerHello`.
+pub struct BleClientHandshakeResult {
+    pub session: BleSession,
+    pub sas: SasColorDuo,
+    pub box_node_id: [u8; 32],
+    pub box_name: String,
+    pub has_existing_admin: bool,
+}
 
-    let hello = BleClientHello {
-        phone_ephemeral_pk: eph_pk,
-        proof_hmac,
-    };
-    let mut raw = Vec::new();
-    ciborium::into_writer(&hello, &mut raw)
-        .map_err(|e| CoucouError::Protocol(format!("ble hello encode: {e}")))?;
-    Ok((
-        raw,
-        BleSession {
-            key,
-            tx_counter: 0,
-            rx_counter: 0,
-        },
-    ))
+impl BleClientHandshake {
+    /// Generates a fresh ephemeral X25519 keypair and serializes `BleClientHello`.
+    pub fn start() -> Result<(Self, Vec<u8>)> {
+        let mut eph_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut eph_bytes);
+        let eph_sk = X25519StaticSecret::from(eph_bytes);
+        eph_bytes.zeroize();
+        let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+
+        let hello = BleClientHello {
+            protocol_version: BLE_PROTOCOL_VERSION,
+            phone_ephemeral_pk: eph_pk,
+        };
+        let mut raw = Vec::new();
+        ciborium::into_writer(&hello, &mut raw)
+            .map_err(|e| CoucouError::Protocol(format!("ble hello encode: {e}")))?;
+        Ok((Self { eph_sk, eph_pk }, raw))
+    }
+
+    /// Verifies the box's `BleHandshakeReply`, derives the shared encrypted `BleSession`,
+    /// and computes the visual 2-color `SasColorDuo` to display to the parent.
+    pub fn finish(self, reply_bytes: &[u8]) -> Result<BleClientHandshakeResult> {
+        if reply_bytes.is_empty() || reply_bytes.len() > MAX_BLE_FRAME_BYTES {
+            return Err(CoucouError::Protocol("invalid ble server reply length".into()));
+        }
+        let reply: BleHandshakeReply = ciborium::from_reader(reply_bytes)
+            .map_err(|e| CoucouError::Protocol(format!("ble server reply decode: {e}")))?;
+
+        let server_hello = match reply {
+            BleHandshakeReply::Challenge(h) => h,
+            BleHandshakeReply::Rejected { reason } => return Err(CoucouError::Unauthorized(reason)),
+            BleHandshakeReply::RateLimited { retry_after_secs } => {
+                return Err(CoucouError::RateLimited { retry_after_secs });
+            }
+        };
+
+        if server_hello.protocol_version != BLE_PROTOCOL_VERSION {
+            return Err(CoucouError::Protocol(format!(
+                "unsupported BLE protocol version {}",
+                server_hello.protocol_version
+            )));
+        }
+
+        let vk = VerifyingKey::from_bytes(&server_hello.box_node_id)
+            .map_err(|_| CoucouError::Crypto("invalid box Ed25519 public key".into()))?;
+        let sig_bytes: [u8; 64] = server_hello
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| CoucouError::Crypto("invalid server hello signature length".into()))?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        let transcript = server_hello_transcript(
+            &self.eph_pk,
+            &server_hello.box_ephemeral_pk,
+            &server_hello.box_node_id,
+            server_hello.has_existing_admin,
+        );
+        vk.verify(&transcript, &sig)
+            .map_err(|_| CoucouError::Unauthorized("invalid box BLE signature".into()))?;
+
+        let shared = self
+            .eph_sk
+            .diffie_hellman(&X25519PublicKey::from(server_hello.box_ephemeral_pk));
+        let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
+        let sas = SasColorDuo::derive(
+            &self.eph_pk,
+            &server_hello.box_ephemeral_pk,
+            &server_hello.box_node_id,
+        );
+
+        Ok(BleClientHandshakeResult {
+            session: BleSession {
+                key,
+                tx_counter: 0,
+                rx_counter: 0,
+                confirmed: false,
+            },
+            sas,
+            box_node_id: server_hello.box_node_id,
+            box_name: server_hello.box_name,
+            has_existing_admin: server_hello.has_existing_admin,
+        })
+    }
 }
 
 /// Box-side BLE handshake gatekeeper with strict anti-neighbor rate-limiting.
 pub struct BleHandshakeGate {
-    box_x25519_secret: [u8; 32],
-    box_x25519_pk: [u8; 32],
-    qr_secret: [u8; 16],
+    identity: DeviceIdentity,
     consecutive_failures: u32,
     locked_until_utc: Option<i64>,
 }
 
 impl BleHandshakeGate {
-    pub fn new(box_identity: &DeviceIdentity, qr_secret: [u8; 16]) -> Self {
-        let raw = box_identity.to_raw_bytes();
-        let mut box_x25519_secret = [0u8; 32];
-        box_x25519_secret.copy_from_slice(&raw[32..64]);
+    pub fn new(box_identity: &DeviceIdentity) -> Self {
         Self {
-            box_x25519_secret,
-            box_x25519_pk: box_identity.x25519_public_bytes(),
-            qr_secret,
+            identity: box_identity.clone(),
             consecutive_failures: 0,
             locked_until_utc: None,
         }
     }
 
-    /// Validates an incoming `BleClientHello` and returns an established `BleSession`.
-    pub fn accept_hello(&mut self, raw: &[u8], now_utc: i64) -> Result<BleSession> {
+    /// Processes an incoming `BleClientHello`, returning the CBOR `BleHandshakeReply`,
+    /// an **unconfirmed** `BleSession` (locked until physical Green button press), and the `SasColorDuo`.
+    pub fn accept_hello(
+        &mut self,
+        raw: &[u8],
+        box_name: &str,
+        has_existing_admin: bool,
+        now_utc: i64,
+    ) -> Result<(Vec<u8>, BleSession, SasColorDuo)> {
         if let Some(until) = self.locked_until_utc {
             if now_utc < until {
                 return Err(CoucouError::RateLimited {
@@ -296,51 +449,107 @@ impl BleHandshakeGate {
             return Err(CoucouError::Protocol("invalid ble hello size".into()));
         }
 
-        let hello: BleClientHello = match ciborium::from_reader(raw) {
-            Ok(h) => h,
+        let hello: BleClientHello = match ciborium::from_reader::<BleClientHello, _>(raw) {
+            Ok(h) if h.protocol_version == BLE_PROTOCOL_VERSION => h,
+            Ok(h) => {
+                self.record_failure(now_utc);
+                return Err(CoucouError::Protocol(format!(
+                    "unsupported ble protocol version {}",
+                    h.protocol_version
+                )));
+            }
             Err(e) => {
                 self.record_failure(now_utc);
                 return Err(CoucouError::Protocol(format!("malformed ble hello: {e}")));
             }
         };
 
-        let expected = compute_qr_proof(&self.qr_secret, &hello.phone_ephemeral_pk, &self.box_x25519_pk)?;
-        if !bool::from(expected.ct_eq(&hello.proof_hmac)) {
-            self.record_failure(now_utc);
-            return Err(CoucouError::Unauthorized("invalid BLE QR secret proof".into()));
-        }
+        let mut eph_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut eph_bytes);
+        let box_eph_sk = X25519StaticSecret::from(eph_bytes);
+        eph_bytes.zeroize();
+        let box_eph_pk = X25519PublicKey::from(&box_eph_sk).to_bytes();
+        let box_node_id = self.identity.node_id();
 
-        self.consecutive_failures = 0;
-        let sk = X25519StaticSecret::from(self.box_x25519_secret);
-        let shared = sk.diffie_hellman(&X25519PublicKey::from(hello.phone_ephemeral_pk));
-        let key = derive_key(shared.as_bytes(), &self.qr_secret, DOMAIN_BLE_SESSION)?;
-        Ok(BleSession {
-            key,
-            tx_counter: 0,
-            rx_counter: 0,
-        })
+        let transcript = server_hello_transcript(
+            &hello.phone_ephemeral_pk,
+            &box_eph_pk,
+            &box_node_id,
+            has_existing_admin,
+        );
+        let signature = self.identity.signing_key().sign(&transcript).to_bytes().to_vec();
+
+        let shared = box_eph_sk.diffie_hellman(&X25519PublicKey::from(hello.phone_ephemeral_pk));
+        let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
+        let sas = SasColorDuo::derive(&hello.phone_ephemeral_pk, &box_eph_pk, &box_node_id);
+
+        let reply = BleHandshakeReply::Challenge(BleServerHello {
+            protocol_version: BLE_PROTOCOL_VERSION,
+            box_ephemeral_pk: box_eph_pk,
+            box_node_id,
+            box_name: box_name.to_string(),
+            has_existing_admin,
+            signature,
+        });
+        let mut reply_bytes = Vec::new();
+        ciborium::into_writer(&reply, &mut reply_bytes)
+            .map_err(|e| CoucouError::Protocol(format!("ble reply encode: {e}")))?;
+
+        Ok((
+            reply_bytes,
+            BleSession {
+                key,
+                tx_counter: 0,
+                rx_counter: 0,
+                confirmed: false,
+            },
+            sas,
+        ))
     }
 
-    fn record_failure(&mut self, now_utc: i64) {
+    /// Encodes a structured rejection or rate-limit reply for wire transmission.
+    pub fn encode_error_reply(err: &CoucouError) -> Vec<u8> {
+        let reply = match err {
+            CoucouError::RateLimited { retry_after_secs } => BleHandshakeReply::RateLimited {
+                retry_after_secs: *retry_after_secs,
+            },
+            other => BleHandshakeReply::Rejected {
+                reason: other.to_string(),
+            },
+        };
+        let mut out = Vec::new();
+        let _ = ciborium::into_writer(&reply, &mut out);
+        out
+    }
+
+    /// Called when the physical user presses Red to reject or the 30 s confirmation window expires.
+    pub fn record_failure(&mut self, now_utc: i64) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= MAX_BLE_FAILED_ATTEMPTS {
             self.locked_until_utc = Some(now_utc + BLE_LOCKOUT_SECS);
         }
     }
+
+    /// Called when the physical user confirms with the Green button.
+    pub fn reset_failures(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until_utc = None;
+    }
 }
 
-fn compute_qr_proof(
-    secret: &[u8; 16],
+fn server_hello_transcript(
     phone_eph_pk: &[u8; 32],
-    box_pk: &[u8; 32],
-) -> Result<[u8; 32]> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret)
-        .map_err(|_| CoucouError::Crypto("hmac init failed".into()))?;
-    mac.update(DOMAIN_BLE_SESSION);
-    mac.update(phone_eph_pk);
-    mac.update(box_pk);
-    let out: [u8; 32] = mac.finalize().into_bytes().into();
-    Ok(out)
+    box_eph_pk: &[u8; 32],
+    box_node_id: &[u8; 32],
+    has_existing_admin: bool,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_BLE_SERVER_HELLO);
+    hasher.update(phone_eph_pk);
+    hasher.update(box_eph_pk);
+    hasher.update(box_node_id);
+    hasher.update([u8::from(has_existing_admin)]);
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
@@ -348,22 +557,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qr_and_encrypted_ble_session_roundtrip() -> Result<()> {
+    fn zero_qr_ble_sas_handshake_and_physical_confirm_gate() -> Result<()> {
         let box_id = DeviceIdentity::generate();
-        let qr = BoxSetupQr::generate("Coucou-4821", &box_id);
-        let parsed = BoxSetupQr::from_uri(&qr.to_uri())?;
-        assert_eq!(qr, parsed);
+        let mut gate = BleHandshakeGate::new(&box_id);
 
-        let mut gate = BleHandshakeGate::new(&box_id, qr.secret);
-        let (hello_bytes, mut phone_sess) = initiate_ble_handshake(&parsed)?;
-        let mut box_sess = gate.accept_hello(&hello_bytes, 1_000)?;
+        let (client_hs, hello_bytes) = BleClientHandshake::start()?;
+        let (reply_bytes, mut box_sess, box_sas) =
+            gate.accept_hello(&hello_bytes, "Boîte de Léo", false, 1_000)?;
+        let phone_res = client_hs.finish(&reply_bytes)?;
 
-        let wire = phone_sess.encrypt_payload(&BleCommand::ScanWifi)?;
-        let cmd: BleCommand = box_sess.decrypt_payload(&wire)?;
-        assert_eq!(cmd, BleCommand::ScanWifi);
+        // Both sides MUST compute the exact same 2-color SAS with left != right!
+        assert_eq!(box_sas, phone_res.sas);
+        assert_ne!(box_sas.left, box_sas.right);
+        assert_eq!(phone_res.box_node_id, box_id.node_id());
+        assert!(!phone_res.has_existing_admin);
 
-        // Replaying the same BLE frame must fail.
-        assert!(box_sess.decrypt_payload::<BleCommand>(&wire).is_err());
+        let mut phone_sess = phone_res.session;
+
+        // Before physical Green press, privileged commands MUST be blocked!
+        let scan_wire = phone_sess.encrypt_payload(&BleCommand::ScanWifi)?;
+        let cmd: BleCommand = box_sess.decrypt_payload(&scan_wire)?;
+        assert!(box_sess.ensure_confirmed_for(&cmd).is_err());
+
+        // CheckConfirmation is allowed before confirmation.
+        let poll_wire = phone_sess.encrypt_payload(&BleCommand::CheckConfirmation)?;
+        let poll_cmd: BleCommand = box_sess.decrypt_payload(&poll_wire)?;
+        assert!(box_sess.ensure_confirmed_for(&poll_cmd).is_ok());
+
+        // Once physical Green button is pressed, ScanWifi succeeds and replay is blocked.
+        box_sess.mark_confirmed();
+        let scan_wire2 = phone_sess.encrypt_payload(&BleCommand::ScanWifi)?;
+        let cmd2: BleCommand = box_sess.decrypt_payload(&scan_wire2)?;
+        assert!(box_sess.ensure_confirmed_for(&cmd2).is_ok());
+        assert!(box_sess.decrypt_payload::<BleCommand>(&scan_wire2).is_err());
         Ok(())
     }
 }

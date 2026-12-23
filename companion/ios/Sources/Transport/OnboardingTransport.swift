@@ -8,17 +8,23 @@ public enum CoucouBleUUIDs {
     public static var txNotify: CBUUID { CBUUID(string: "C0C00003-434F-5543-4F55-000000000001") }
 }
 
-/// Platform-agnostic transport for the encrypted BLE GATT onboarding protocol.
-public protocol OnboardingTransport: Sendable {
-    func connect(bleName: String) async throws
-    func sendFrame(_ data: Data) async throws -> Data
-    func disconnect() async
+/// Nearby Coucou box discovered via BLE service UUID advertising (`C0C00001-...`).
+public struct DiscoveredCoucouBox: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let rssi: Int
+
+    public init(id: UUID, name: String, rssi: Int) {
+        self.id = id
+        self.name = name
+        self.rssi = rssi
+    }
 }
 
 public enum OnboardingTransportError: Error, LocalizedError {
     case bluetoothPoweredOff
     case bluetoothUnauthorized
-    case boxNotFound(String)
+    case boxNotFound
     case notConnected
     case invalidFrame
     case timeout
@@ -29,8 +35,8 @@ public enum OnboardingTransportError: Error, LocalizedError {
             "Le Bluetooth de votre iPhone est désactivé. Activez-le dans le Centre de contrôle."
         case .bluetoothUnauthorized:
             "Autorisez le Bluetooth dans Réglages > Coucou pour installer votre boîte."
-        case .boxNotFound(let name):
-            "Boîte « \(name) » introuvable à proximité. Vérifiez que son anneau respire en bleu."
+        case .boxNotFound:
+            "Aucune boîte Coucou trouvée à proximité. Maintenez Rouge + Vert 5 secondes jusqu’à ce que l’anneau scintille en bleu."
         case .notConnected:
             "Connexion Bluetooth perdue avec la boîte."
         case .invalidFrame:
@@ -41,12 +47,18 @@ public enum OnboardingTransportError: Error, LocalizedError {
     }
 }
 
-/// Production iPhone `CoreBluetooth` GATT transport with `u16 BE` length-prefixed
-/// MTU chunking/reassembly matching `device/src/drivers/ble_framing.rs` bit-for-bit.
-public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTransport, @unchecked Sendable {
+/// Production iPhone `CoreBluetooth` GATT transport with proximity discovery and
+/// `u16 BE` length-prefixed MTU chunking/reassembly matching `device/src/drivers/ble_framing.rs`.
+public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "ch.helvet.coucou.ble")
     private var central: CBCentralManager?
-    private var targetBleName: String?
+    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+    private var discoveredBoxes: [UUID: DiscoveredCoucouBox] = [:]
+
+    private var onDiscoveryUpdate: (@Sendable ([DiscoveredCoucouBox]) -> Void)?
+    private var onDiscoveryError: (@Sendable (Error) -> Void)?
+    private var isScanning = false
+
     private var peripheral: CBPeripheral?
     private var rxChar: CBCharacteristic?
     private var txChar: CBCharacteristic?
@@ -59,21 +71,58 @@ public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTranspo
         super.init()
     }
 
-    public func connect(bleName: String) async throws {
+    /// Scans for nearby Coucou boxes advertising `CoucouBleUUIDs.service`, sorting closest first.
+    public func startDiscovery(
+        onUpdate: @escaping @Sendable ([DiscoveredCoucouBox]) -> Void,
+        onError: @escaping @Sendable (Error) -> Void
+    ) {
+        queue.async {
+            self.onDiscoveryUpdate = onUpdate
+            self.onDiscoveryError = onError
+            self.discoveredPeripherals.removeAll()
+            self.discoveredBoxes.removeAll()
+            self.isScanning = true
+
+            if let existing = self.central {
+                self.beginScanIfPoweredOn(existing)
+            } else {
+                self.central = CBCentralManager(delegate: self, queue: self.queue)
+            }
+        }
+    }
+
+    public func stopDiscovery() {
+        queue.async {
+            self.isScanning = false
+            self.central?.stopScan()
+            self.onDiscoveryUpdate = nil
+            self.onDiscoveryError = nil
+        }
+    }
+
+    /// Connects to a previously discovered Coucou box and waits until TX GATT notifications are active.
+    public func connect(to boxID: UUID) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async {
-                self.targetBleName = bleName
+                guard let target = self.discoveredPeripherals[boxID], let mgr = self.central else {
+                    cont.resume(throwing: OnboardingTransportError.boxNotFound)
+                    return
+                }
+                self.isScanning = false
+                mgr.stopScan()
                 self.connectContinuation = cont
                 self.rxBuffer.removeAll()
-                let mgr = CBCentralManager(delegate: self, queue: self.queue)
-                self.central = mgr
+                self.rxChar = nil
+                self.txChar = nil
+                self.peripheral = target
+                target.delegate = self
+                mgr.connect(target, options: nil)
 
-                // 15-second scan/connect timeout
                 self.queue.asyncAfter(deadline: .now() + 15) {
                     if let pending = self.connectContinuation {
                         self.connectContinuation = nil
-                        self.central?.stopScan()
-                        pending.resume(throwing: OnboardingTransportError.boxNotFound(bleName))
+                        mgr.cancelPeripheralConnection(target)
+                        pending.resume(throwing: OnboardingTransportError.timeout)
                     }
                 }
             }
@@ -93,7 +142,6 @@ public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTranspo
                 self.rxBuffer.removeAll()
                 self.responseContinuation = cont
 
-                // Frame: [len_hi, len_lo, payload...] chunked at negotiated ATT MTU (min 20 B for Pi 3B BLE 4.1)
                 let len = UInt16(data.count)
                 var framed = Data(capacity: 2 + data.count)
                 framed.append(UInt8((len >> 8) & 0xFF))
@@ -122,6 +170,9 @@ public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTranspo
     public func disconnect() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async {
+                self.isScanning = false
+                self.onDiscoveryUpdate = nil
+                self.onDiscoveryError = nil
                 self.central?.stopScan()
                 if let p = self.peripheral {
                     self.central?.cancelPeripheralConnection(p)
@@ -129,24 +180,51 @@ public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTranspo
                 self.peripheral = nil
                 self.rxChar = nil
                 self.txChar = nil
+                if let pending = self.connectContinuation {
+                    self.connectContinuation = nil
+                    pending.resume(throwing: OnboardingTransportError.notConnected)
+                }
+                if let pending = self.responseContinuation {
+                    self.responseContinuation = nil
+                    pending.resume(throwing: OnboardingTransportError.notConnected)
+                }
                 cont.resume()
             }
+        }
+    }
+
+    private func beginScanIfPoweredOn(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            if isScanning {
+                central.scanForPeripherals(
+                    withServices: [CoucouBleUUIDs.service],
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                )
+            }
+        case .poweredOff:
+            failAll(OnboardingTransportError.bluetoothPoweredOff)
+        case .unauthorized:
+            failAll(OnboardingTransportError.bluetoothUnauthorized)
+        default:
+            break
+        }
+    }
+
+    private func failAll(_ error: Error) {
+        if let errCb = onDiscoveryError {
+            errCb(error)
+        }
+        if let cont = connectContinuation {
+            connectContinuation = nil
+            cont.resume(throwing: error)
         }
     }
 }
 
 extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        switch central.state {
-        case .poweredOn:
-            central.scanForPeripherals(withServices: [CoucouBleUUIDs.service], options: nil)
-        case .poweredOff:
-            failConnect(OnboardingTransportError.bluetoothPoweredOff)
-        case .unauthorized:
-            failConnect(OnboardingTransportError.bluetoothUnauthorized)
-        default:
-            break
-        }
+        beginScanIfPoweredOn(central)
     }
 
     public func centralManager(
@@ -155,20 +233,25 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        // Never reject based on iOS's stale cached `peripheral.name` (e.g. after a box factory reset
-        // changes `Coucou-XXXX` on the same Pi 3B Bluetooth MAC). We already scan strictly for
-        // `CoucouBleUUIDs.service`, and `BleHandshakeGate` cryptographically authenticates the exact box!
-        if let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
-           let target = targetBleName,
-           !target.isEmpty,
-           !advName.isEmpty,
-           advName != target {
-            return
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (advName?.isEmpty == false ? advName : nil)
+            ?? (fallbackName?.isEmpty == false ? fallbackName : nil)
+            ?? "Boîte Coucou"
+        let rssiInt = RSSI.intValue == 127 ? -90 : RSSI.intValue
+
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        discoveredBoxes[peripheral.identifier] = DiscoveredCoucouBox(
+            id: peripheral.identifier,
+            name: displayName,
+            rssi: rssiInt
+        )
+        let sorted = discoveredBoxes.values.sorted { lhs, rhs in
+            if lhs.rssi != rhs.rssi { return lhs.rssi > rhs.rssi }
+            return lhs.name < rhs.name
         }
-        central.stopScan()
-        self.peripheral = peripheral
-        peripheral.delegate = self
-        central.connect(peripheral, options: nil)
+        onDiscoveryUpdate?(sorted)
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -180,16 +263,16 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         didFailToConnect peripheral: CBPeripheral,
         error: Error?
     ) {
-        failConnect(error ?? OnboardingTransportError.notConnected)
+        failAll(error ?? OnboardingTransportError.notConnected)
     }
 
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
-            failConnect(error)
+            failAll(error)
             return
         }
         guard let svc = peripheral.services?.first(where: { $0.uuid == CoucouBleUUIDs.service }) else {
-            failConnect(OnboardingTransportError.notConnected)
+            failAll(OnboardingTransportError.notConnected)
             return
         }
         peripheral.discoverCharacteristics([CoucouBleUUIDs.rxWrite, CoucouBleUUIDs.txNotify], for: svc)
@@ -201,7 +284,7 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         error: Error?
     ) {
         if let error {
-            failConnect(error)
+            failAll(error)
             return
         }
         for char in service.characteristics ?? [] {
@@ -213,7 +296,7 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
             }
         }
         if rxChar == nil || txChar == nil {
-            failConnect(OnboardingTransportError.notConnected)
+            failAll(OnboardingTransportError.notConnected)
         }
     }
 
@@ -224,7 +307,7 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
     ) {
         guard characteristic.uuid == CoucouBleUUIDs.txNotify else { return }
         if let error {
-            failConnect(error)
+            failAll(error)
             return
         }
         if characteristic.isNotifying, rxChar != nil, let cont = connectContinuation {
@@ -266,40 +349,5 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
             responseContinuation = nil
             cont.resume(returning: payload)
         }
-    }
-
-    private func failConnect(_ error: Error) {
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume(throwing: error)
-        }
-    }
-}
-
-#if DEBUG && targetEnvironment(simulator)
-/// Simulator-only loopback adapter to test 100% of BLE QR + Wi-Fi onboarding
-/// against `CoucouSimulator.app` on macOS. Never compiled into TestFlight/Release builds.
-public final class SimLoopbackOnboardingTransport: OnboardingTransport {
-    public init() {}
-
-    public func connect(bleName: String) async throws {
-        _ = bleName
-    }
-
-    public func sendFrame(_ data: Data) async throws -> Data {
-        return data
-    }
-
-    public func disconnect() async {}
-}
-#endif
-
-public enum OnboardingTransportFactory {
-    public static func makeDefault() -> any OnboardingTransport {
-        #if DEBUG && targetEnvironment(simulator)
-        return SimLoopbackOnboardingTransport()
-        #else
-        return CoreBluetoothOnboardingTransport()
-        #endif
     }
 }

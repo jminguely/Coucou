@@ -3,10 +3,13 @@
 //! Exposes the Coucou Onboarding GATT Service (`C0C00001-...`), RX write (`C0C00002-...`),
 //! and TX notify (`C0C00003-...`) characteristics matching `OnboardingTransport.swift` bit-for-bit.
 //!
-//! Security invariants:
-//! - Only active during `BleOnboarding` (initial setup or 5 s Red+Green physical hold, 180 s max).
-//! - Enforces `BleHandshakeGate` HMAC-SHA256 QR secret verification + 5-failure 60 s lockout.
-//! - All commands after ClientHello are XChaCha20-Poly1305 encrypted with anti-replay counters.
+//! Security invariants (Zero-QR v2):
+//! - Only active during `BleOnboarding` (triggered by 5 s Red+Green physical hold, 180 s max).
+//! - Handshake derives an ephemeral X25519 encrypted session + 2-color visual SAS (`6 + 6` LEDs).
+//! - No privileged command (`ScanWifi`, `ConfigureWifi`, `EnrollAdmin`) is accepted until the
+//!   physical Green button is pressed on the box (`confirm_pairing()`).
+//! - If the box already has an Admin, `EnrollAdmin` is strictly rejected (Wi-Fi changes only).
+//! - 5 rejected/failed handshakes trigger a 60 s lockout.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -15,9 +18,12 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use coucou_core::ble::SasColor;
 #[cfg(target_os = "linux")]
 use coucou_core::{
-    ble::{BleCommand, BleHandshakeGate, BleResponse, BleSession},
+    ble::{
+        BLE_CONFIRM_TIMEOUT_SECS, BleCommand, BleHandshakeGate, BleResponse, BleSession,
+    },
     crypto::{DeviceIdentity, DeviceKind},
     protocol::{ContactColor, PeerRole},
     storage::CoucouStore,
@@ -60,15 +66,27 @@ const BLUEZ_ADAPTER_PATH: &str = "/org/bluez/hci0";
 /// Events emitted by the BlueZ BLE GATT server back into the Pi hardware loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlePeripheralEvent {
+    PairingRequested { left: SasColor, right: SasColor },
     AdminEnrolled { admin_name: String, box_name: String },
     SetupFinished,
 }
 
-/// Control commands sent from `LinuxBluezBle` (`BleHal`) to the async D-Bus task.
+/// Control commands sent from the hardware loop / `LinuxBluezBle` to the async D-Bus task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleControlCmd {
     StartAdvertising,
     StopAdvertising,
+    ConfirmPairing,
+    RejectPairing,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BleConfirmState {
+    None,
+    Pending { expires_at_utc: i64 },
+    Accepted,
+    Rejected { reason: String },
 }
 
 #[cfg(target_os = "linux")]
@@ -78,12 +96,19 @@ struct BleSessionState {
     iroh_addr_provider: Arc<dyn Fn() -> String + Send + Sync>,
     gate: BleHandshakeGate,
     session: Option<BleSession>,
+    confirm_state: BleConfirmState,
     reassembler: BlePacketReassembler,
     event_tx: mpsc::UnboundedSender<BlePeripheralEvent>,
 }
 
 #[cfg(target_os = "linux")]
 impl BleSessionState {
+    fn reset_session(&mut self) {
+        self.session = None;
+        self.confirm_state = BleConfirmState::None;
+        self.reassembler.reset();
+    }
+
     fn handle_packet(&mut self, packet: &[u8]) -> Vec<u8> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -91,17 +116,42 @@ impl BleSessionState {
             .unwrap_or(1_700_000_000);
 
         if self.session.is_none() {
-            return match self.gate.accept_hello(packet, now) {
-                Ok(sess) => {
-                    println!("  [BLE] Handshake authenticated (QR proof valid)");
+            let (box_name, has_existing_admin) = self
+                .store
+                .lock()
+                .ok()
+                .map(|st| {
+                    let name = st
+                        .get_settings()
+                        .map(|s| s.box_name)
+                        .unwrap_or_else(|_| "Ma boîte Coucou".to_string());
+                    let admin = st.has_any_admin().unwrap_or(false);
+                    (name, admin)
+                })
+                .unwrap_or_else(|| ("Ma boîte Coucou".to_string(), false));
+
+            return match self
+                .gate
+                .accept_hello(packet, &box_name, has_existing_admin, now)
+            {
+                Ok((reply_bytes, sess, sas)) => {
+                    println!(
+                        "  [BLE] Handshake challenge sent (SAS={} — awaiting Green button press)",
+                        sas.french_label()
+                    );
                     self.session = Some(sess);
-                    vec![0x00]
+                    self.confirm_state = BleConfirmState::Pending {
+                        expires_at_utc: now + BLE_CONFIRM_TIMEOUT_SECS,
+                    };
+                    let _ = self.event_tx.send(BlePeripheralEvent::PairingRequested {
+                        left: sas.left,
+                        right: sas.right,
+                    });
+                    reply_bytes
                 }
                 Err(e) => {
                     eprintln!("  [BLE] Handshake rejected: {e}");
-                    let mut err = vec![0x01];
-                    err.extend_from_slice(e.to_string().as_bytes());
-                    err
+                    BleHandshakeGate::encode_error_reply(&e)
                 }
             };
         }
@@ -113,90 +163,142 @@ impl BleSessionState {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("  [BLE] Decrypt error: {e}");
-                self.session = None;
+                self.reset_session();
                 return vec![0x01];
             }
         };
 
-        let response = match cmd {
-            BleCommand::ScanWifi => {
-                println!("  [BLE] Scanning 2.4 GHz Wi-Fi networks...");
-                let current_ssid = current_wifi_ssid_linux();
-                let is_online = is_wifi_online_linux();
-                let nets = scan_wifi_24ghz_linux();
-                println!(
-                    "  [BLE] Wi-Fi status: current={current_ssid:?}, online={is_online}, found {} 2.4 GHz network(s)",
-                    nets.len()
-                );
-                BleResponse::WifiList {
-                    current_ssid,
-                    is_online,
-                    networks: nets,
-                }
-            }
-            BleCommand::ConfigureWifi { ssid, passphrase } => {
-                println!("  [BLE] Configuring Wi-Fi SSID '{ssid}'...");
-                match connect_wifi_linux(&ssid, &passphrase) {
-                    Ok(()) => {
-                        println!("  [BLE] Wi-Fi connected to '{ssid}'");
-                        BleResponse::WifiConnected { ssid }
+        // Sync physical Green button confirmation into BleSession before gating commands
+        if matches!(self.confirm_state, BleConfirmState::Accepted) {
+            sess.mark_confirmed();
+        }
+
+        let mut drop_session_after = false;
+        let response = if let Err(unauth) = sess.ensure_confirmed_for(&cmd) {
+            BleResponse::Error(unauth.to_string())
+        } else {
+            match cmd {
+                BleCommand::CheckConfirmation => match &self.confirm_state {
+                    BleConfirmState::Accepted => {
+                        sess.mark_confirmed();
+                        BleResponse::ConfirmationAccepted
                     }
-                    Err(reason) => {
-                        eprintln!("  [BLE] Wi-Fi connect failed: {reason}");
-                        BleResponse::WifiError { reason }
+                    BleConfirmState::Pending { expires_at_utc } => {
+                        if now > *expires_at_utc {
+                            self.gate.record_failure(now);
+                            self.confirm_state = BleConfirmState::Rejected {
+                                reason: "Temps écoulé (30 s) — appuyez sur le bouton Vert de la boîte.".into(),
+                            };
+                            drop_session_after = true;
+                            BleResponse::ConfirmationRejected {
+                                reason: "Temps écoulé (30 s) — appuyez sur le bouton Vert de la boîte.".into(),
+                            }
+                        } else {
+                            BleResponse::ConfirmationPending
+                        }
+                    }
+                    BleConfirmState::Rejected { reason } => {
+                        drop_session_after = true;
+                        BleResponse::ConfirmationRejected {
+                            reason: reason.clone(),
+                        }
+                    }
+                    BleConfirmState::None => {
+                        drop_session_after = true;
+                        BleResponse::ConfirmationRejected {
+                            reason: "Session expirée.".into(),
+                        }
+                    }
+                },
+                BleCommand::ScanWifi => {
+                    println!("  [BLE] Scanning 2.4 GHz Wi-Fi networks...");
+                    let current_ssid = current_wifi_ssid_linux();
+                    let is_online = is_wifi_online_linux();
+                    let nets = scan_wifi_24ghz_linux();
+                    println!(
+                        "  [BLE] Wi-Fi status: current={current_ssid:?}, online={is_online}, found {} 2.4 GHz network(s)",
+                        nets.len()
+                    );
+                    BleResponse::WifiList {
+                        current_ssid,
+                        is_online,
+                        networks: nets,
                     }
                 }
-            }
-            BleCommand::EnrollAdmin {
-                admin_card,
-                box_name,
-            } => {
-                if let Err(e) = admin_card.verify() {
-                    BleResponse::Error(format!("invalid admin card: {e}"))
-                } else if let Ok(st) = self.store.lock() {
-                    let clean_name = if box_name.trim().is_empty() {
-                        "Ma boîte Coucou".to_string()
-                    } else {
-                        box_name.trim().to_string()
-                    };
-                    let mut settings = st.get_settings().unwrap_or_default();
-                    settings.box_name = clean_name.clone();
-                    let _ = st.save_settings(&settings);
-                    match st.upsert_peer(&admin_card, PeerRole::Admin, ContactColor::Ciel, now) {
+                BleCommand::ConfigureWifi { ssid, passphrase } => {
+                    println!("  [BLE] Configuring Wi-Fi SSID '{ssid}'...");
+                    match connect_wifi_linux(&ssid, &passphrase) {
                         Ok(()) => {
-                            let box_card = self
-                                .identity
-                                .signed_card(clean_name.clone(), DeviceKind::Box);
-                            let box_iroh_addr_json = (self.iroh_addr_provider)();
-                            println!(
-                                "  [BLE] Enrolled Admin '{}' for box '{}'",
-                                admin_card.display_name, clean_name
-                            );
-                            let _ = self.event_tx.send(BlePeripheralEvent::AdminEnrolled {
-                                admin_name: admin_card.display_name,
-                                box_name: clean_name,
-                            });
-                            BleResponse::AdminEnrolled {
-                                box_card,
-                                box_iroh_addr_json,
+                            println!("  [BLE] Wi-Fi connected to '{ssid}'");
+                            BleResponse::WifiConnected { ssid }
+                        }
+                        Err(reason) => {
+                            eprintln!("  [BLE] Wi-Fi connect failed: {reason}");
+                            BleResponse::WifiError { reason }
+                        }
+                    }
+                }
+                BleCommand::EnrollAdmin {
+                    admin_card,
+                    box_name,
+                } => {
+                    if let Err(e) = admin_card.verify() {
+                        BleResponse::Error(format!("invalid admin card: {e}"))
+                    } else if let Ok(st) = self.store.lock() {
+                        // SECURITY INVARIANT: once an Admin owns the box, BLE mode ONLY allows
+                        // Wi-Fi reconfiguration — never hijacking or adding a new Admin!
+                        if st.has_any_admin().unwrap_or(false) {
+                            BleResponse::Error(
+                                "Cette boîte appartient déjà à un parent. Seul le Wi-Fi peut être modifié."
+                                    .into(),
+                            )
+                        } else {
+                            let clean_name = if box_name.trim().is_empty() {
+                                "Ma boîte Coucou".to_string()
+                            } else {
+                                box_name.trim().to_string()
+                            };
+                            let mut settings = st.get_settings().unwrap_or_default();
+                            settings.box_name = clean_name.clone();
+                            let _ = st.save_settings(&settings);
+                            match st.upsert_peer(&admin_card, PeerRole::Admin, ContactColor::Ciel, now) {
+                                Ok(()) => {
+                                    let box_card = self
+                                        .identity
+                                        .signed_card(clean_name.clone(), DeviceKind::Box);
+                                    let box_iroh_addr_json = (self.iroh_addr_provider)();
+                                    println!(
+                                        "  [BLE] Enrolled Admin '{}' for box '{}'",
+                                        admin_card.display_name, clean_name
+                                    );
+                                    let _ = self.event_tx.send(BlePeripheralEvent::AdminEnrolled {
+                                        admin_name: admin_card.display_name,
+                                        box_name: clean_name,
+                                    });
+                                    BleResponse::AdminEnrolled {
+                                        box_card,
+                                        box_iroh_addr_json,
+                                    }
+                                }
+                                Err(e) => BleResponse::Error(format!("store peer failed: {e}")),
                             }
                         }
-                        Err(e) => BleResponse::Error(format!("store peer failed: {e}")),
+                    } else {
+                        BleResponse::Error("store mutex poisoned".into())
                     }
-                } else {
-                    BleResponse::Error("store mutex poisoned".into())
                 }
-            }
-            BleCommand::FinishSetup => {
-                println!("  [BLE] Setup finished by Admin — closing BLE onboarding");
-                let _ = self.event_tx.send(BlePeripheralEvent::SetupFinished);
-                BleResponse::SetupFinished
+                BleCommand::FinishSetup => {
+                    println!("  [BLE] Setup finished — closing BLE onboarding");
+                    let _ = self.event_tx.send(BlePeripheralEvent::SetupFinished);
+                    drop_session_after = true;
+                    BleResponse::SetupFinished
+                }
             }
         };
 
         let encrypted = sess.encrypt_payload(&response).unwrap_or_else(|_| vec![0x01]);
-        if matches!(response, BleResponse::SetupFinished) {
-            self.session = None;
+        if drop_session_after {
+            self.reset_session();
         }
         encrypted
     }
@@ -262,10 +364,8 @@ impl GattTxCharInterface {
         if let Ok(mut g) = self.notifying.lock() {
             *g = true;
         }
-        // Reset session whenever a client subscribes so re-scanning the QR after a cancel always works cleanly.
         if let Ok(mut st) = self.state.lock() {
-            st.session = None;
-            st.reassembler.reset();
+            st.reset_session();
         }
     }
 
@@ -274,8 +374,7 @@ impl GattTxCharInterface {
             *g = false;
         }
         if let Ok(mut st) = self.state.lock() {
-            st.session = None;
-            st.reassembler.reset();
+            st.reset_session();
         }
     }
 }
@@ -324,8 +423,6 @@ impl GattRxCharInterface {
             return;
         };
 
-        // Return immediately from D-Bus `WriteValue` so BlueZ sends the ATT Write Response in <1 ms;
-        // execute Wi-Fi/crypto work & TX notifications asynchronously without risking D-Bus timeouts!
         let state_arc = Arc::clone(&self.state);
         let tx_value_arc = Arc::clone(&self.tx_value);
         let conn_clone = self.conn.clone();
@@ -400,19 +497,23 @@ impl LinuxBluezBle {
     pub fn spawn(
         ble_name: String,
         identity: DeviceIdentity,
-        qr_secret: [u8; 16],
         store: Arc<Mutex<CoucouStore>>,
         iroh_addr_provider: Arc<dyn Fn() -> String + Send + Sync>,
-    ) -> (Self, mpsc::UnboundedReceiver<BlePeripheralEvent>) {
+    ) -> (
+        Self,
+        mpsc::UnboundedSender<BleControlCmd>,
+        mpsc::UnboundedReceiver<BlePeripheralEvent>,
+    ) {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let state = Arc::new(Mutex::new(BleSessionState {
-            gate: BleHandshakeGate::new(&identity, qr_secret),
+            gate: BleHandshakeGate::new(&identity),
             identity,
             store,
             iroh_addr_provider,
             session: None,
+            confirm_state: BleConfirmState::None,
             reassembler: BlePacketReassembler::default(),
             event_tx,
         }));
@@ -421,11 +522,13 @@ impl LinuxBluezBle {
             run_bluez_controller(ble_name, state, ctrl_rx).await;
         });
 
+        let ctrl_tx_ext = ctrl_tx.clone();
         (
             Self {
                 advertising: false,
                 ctrl_tx,
             },
+            ctrl_tx_ext,
             event_rx,
         )
     }
@@ -502,10 +605,7 @@ async fn run_bluez_controller(
         eprintln!("coucou-ble: RX characteristic export failed: {e}");
         return;
     }
-    if let Err(e) = server
-        .at(BLE_ADV_PATH, LeAdvertisementInterface)
-        .await
-    {
+    if let Err(e) = server.at(BLE_ADV_PATH, LeAdvertisementInterface).await {
         eprintln!("coucou-ble: LEAdvertisement export failed: {e}");
         return;
     }
@@ -517,10 +617,8 @@ async fn run_bluez_controller(
                 if is_registered {
                     continue;
                 }
-                // Reset any stale partial BLE session before advertising anew
                 if let Ok(mut st) = state.lock() {
-                    st.session = None;
-                    st.reassembler.reset();
+                    st.reset_session();
                 }
                 let mut last_err = None;
                 for attempt in 1..=8 {
@@ -549,9 +647,35 @@ async fn run_bluez_controller(
                 if !is_registered {
                     continue;
                 }
+                if let Ok(mut st) = state.lock() {
+                    st.reset_session();
+                }
                 stop_bluez_ble(&conn).await;
                 is_registered = false;
                 println!("coucou-ble: BlueZ GATT peripheral STOPPED");
+            }
+            BleControlCmd::ConfirmPairing => {
+                if let Ok(mut st) = state.lock() {
+                    st.confirm_state = BleConfirmState::Accepted;
+                    st.gate.reset_failures();
+                    if let Some(sess) = st.session.as_mut() {
+                        sess.mark_confirmed();
+                    }
+                    println!("  [BLE] Physical Green button pressed -> BLE session CONFIRMED!");
+                }
+            }
+            BleControlCmd::RejectPairing => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(1_700_000_000);
+                if let Ok(mut st) = state.lock() {
+                    st.gate.record_failure(now);
+                    st.confirm_state = BleConfirmState::Rejected {
+                        reason: "Appairage refusé sur la boîte Coucou.".into(),
+                    };
+                    println!("  [BLE] Physical rejection / timeout -> BLE session REJECTED");
+                }
             }
         }
     }
@@ -588,7 +712,6 @@ async fn find_bluez_adapter(conn: &Connection) -> Result<String, zbus::Error> {
 async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zbus::Error> {
     let adapter = find_bluez_adapter(conn).await?;
 
-    // 1. Ensure adapter is powered on & alias matches ble_name
     let _ = conn
         .call_method(
             Some("org.bluez"),
@@ -608,7 +731,6 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zb
         )
         .await;
 
-    // 2. Register GATT Application
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let app_path = ObjectPath::from_static_str_unchecked(BLE_APP_ROOT);
     conn.call_method(
@@ -620,7 +742,6 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zb
     )
     .await?;
 
-    // 3. Register LE Peripheral Advertisement
     let adv_path = ObjectPath::from_static_str_unchecked(BLE_ADV_PATH);
     conn.call_method(
         Some("org.bluez"),

@@ -18,7 +18,7 @@ settings:
     INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
     INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
     INFOPLIST_KEY_NSMicrophoneUsageDescription: "Coucou utilise le micro pour enregistrer vos messages vocaux et les prénoms des cartes photo."
-    INFOPLIST_KEY_NSCameraUsageDescription: "Coucou utilise la caméra pour scanner le QR code sous la boîte ou une invitation familiale."
+    INFOPLIST_KEY_NSCameraUsageDescription: "Coucou utilise la caméra pour scanner une invitation familiale par QR code."
     INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Coucou utilise le Bluetooth uniquement lors de l'installation ou du changement de Wi-Fi de votre boîte."
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Coucou se connecte directement à vos boîtes sur le réseau local."
 

@@ -1,15 +1,15 @@
 # Coucou — Guide complet de fabrication, mise en production & maintenance
 
 Ce manuel regroupe toutes les procédures reproductibles pour :
-1. Créer une carte SD **anti-corruption** (OS en lecture seule `OverlayFS` + partition `/data` dédiée),
-2. Mettre en service une nouvelle boîte en atelier et **imprimer son autocollant QR unique**,
+1. Créer une carte SD **100 % prête à l’emploi (Out-of-the-Box)** avec OS anti-corruption (`OverlayFS` lecture seule) + partition `/data` dédiée,
+2. Appairer une boîte neuve **sans QR code ni SSH** (Bluetooth proximité + vérification visuelle 2 couleurs + bouton Vert),
 3. Publier une **mise à jour OTA signée Ed25519** vers toutes les boîtes de la famille,
 4. Distribuer l’app iOS via **TestFlight**,
-5. Dépanner ou remettre à zéro une boîte.
+5. Changer de Wi-Fi ou effectuer une **réinitialisation d’usine physique autonome** (sans ordinateur).
 
 ---
 
-## 1. Préparer une carte SD 32 Go anti-corruption (`OverlayFS` + `/data`)
+## 1. Préparer une carte SD 32 Go prête à l’emploi (`OverlayFS` + `/data`)
 
 ### Pourquoi 3 partitions ?
 | Partition | Point de montage | Format | Rôle |
@@ -18,48 +18,55 @@ Ce manuel regroupe toutes les procédures reproductibles pour :
 | `mmcblk0p2` | `/` | ext4 **OverlayFS (lecture seule)** | OS Raspberry Pi OS Lite figé — **immunisé contre les débranchements brutaux** |
 | `mmcblk0p3` | `/data` | ext4 (`noatime,commit=5`) | SQLite WAL, vocaux chiffrés au repos, clés, slots OTA `slot_a` / `slot_b` |
 
-> **Règle d’or :** l’image `.img.xz` ne contient **aucune clé secrète (`device.key`, `setup_qr.secret`) ni aucun mot de passe Wi-Fi**. Chaque boîte génère sa propre identité cryptographique au premier boot.
+> **Règle d’or :** l’image `.img.xz` ne contient **aucune clé secrète ni aucun mot de passe Wi-Fi**. Chaque boîte génère automatiquement sa propre identité cryptographique Ed25519/X25519 au premier démarrage.
 
 ### Construire l’image SD sur ton Mac (une seule fois par version)
 Assure-toi que Docker Desktop est lancé, puis :
 ```bash
-# Image atelier (SSH temporairement ouvert pour lancer ./scripts/manufacture-box.sh, puis verrouillé en fin d’atelier)
-make build-image PROFILE=dev
+# Image production prête à offrir (par défaut : SSH/Avahi coupés + OverlayFS activé au 1er boot)
+make build-image
 
-# OU image production directe (SSH/Avahi coupés + OverlayFS activé dès le 1er boot)
-make build-image PROFILE=prod
+# OU image banc de dev (SSH temporairement ouvert pour debug / tests matériels)
+make build-image PROFILE=dev
 ```
 Le fichier est créé dans `dist/images/coucou-pi3b-<profile>-v<version>.img.xz`.
 
-### Flasher une nouvelle carte MicroSD 32 Go
-1. Ouvre **Raspberry Pi Imager** → *Modèle : Raspberry Pi 3* → *OS : Utiliser une image personnalisée* → sélectionne `dist/images/coucou-pi3b-dev-v*.img.xz`.
-2. Pour le mode atelier (`PROFILE=dev`), configure uniquement ton Wi-Fi d’atelier + l’utilisateur `coucou` dans les options avancées d’Imager (les réglages Wi-Fi seront remplacés par ceux des parents lors de l’installation BLE).
-3. Insère la carte SD dans le Raspberry Pi 3B et allume-le : au premier démarrage, `coucou-firstboot.service` étend automatiquement `/data` (`p3`) à toute la capacité des 32 Go !
+### Flasher une nouvelle boîte (zéro configuration requise !)
+1. Ouvre **Raspberry Pi Imager** → *Modèle : Raspberry Pi 3* → *OS : Utiliser une image personnalisée* → sélectionne `dist/images/coucou-pi3b-prod-v*.img.xz`.
+2. **Ne configure rien** dans les options personnalisées (pas de Wi-Fi, pas de SSH) et flashe la carte MicroSD 32 Go.
+3. Insère la carte SD dans le Raspberry Pi 3B câblé selon [hardware/WIRING.md](WIRING.md) *(PN532 en **3,3 V strict** + DIP `SEL0=1, SEL1=0` ; anneau LED sur `GPIO 10`)* et ferme le boîtier Teko 215P.5.
+4. **C’est tout !** Au premier branchement, la boîte étend `/data` à toute la carte SD, verrouille `/` en lecture seule (`OverlayFS`), et est **100 % prête à être offerte**.
 
 ---
 
-## 2. Assemblage & mise en service d’une nouvelle boîte (atelier)
+## 2. Premier allumage chez les parents (zéro QR, zéro ordinateur)
 
-1. Câble tous les composants selon [hardware/WIRING.md](WIRING.md) *(rappel PN532 : **3,3 V strict** + DIP `SEL0=1, SEL1=0` ; anneau LED sur `GPIO 10`)*.
-2. Lance le script d’atelier depuis ton Mac :
+Le Bluetooth est **strictement coupé par défaut**, même sur une boîte neuve.
+
+1. Les parents branchent la boîte sur secteur et ouvrent l’app **Coucou** (TestFlight).
+2. Ils maintiennent les deux boutons **Rouge + Vert ensemble pendant 5 secondes** → l’anneau scintille doucement en **bleu** (mode réglage ouvert 3 minutes).
+3. Dans l’app iPhone, ils sélectionnent la boîte détectée à proximité (`Coucou-XXXX`).
+4. Les deux appareils négocient une session chiffrée X25519 et affichent un **duo de 2 couleurs distinctes** (6 LEDs + 6 LEDs parmi Rouge, Jaune, Vert, Bleu, Violet) :
+   - Si les 2 couleurs sur l’anneau correspondent à l’écran de l’iPhone, le parent appuie sur le **bouton Vert** de la boîte pour confirmer (le bouton **Rouge** refuse ; 5 refus déclenchent un blocage anti-voisin de 60 s).
+5. L’app configure le Wi-Fi 2,4 GHz, enregistre le parent comme **Admin** et coupe le Bluetooth.
+
+> **Protection anti-prise de contrôle :** une fois un parent Admin enregistré, un futur maintien **Rouge + Vert 5 s** (par exemple pour connecter la boîte au Wi-Fi des vacances) permet **uniquement de changer de Wi-Fi** — il est cryptographiquement impossible d’ajouter ou d’écraser l’Admin sans réinitialisation d’usine physique.
+
+---
+
+## 3. Contrôle matériel optionnel en atelier (`PROFILE=dev`)
+
+Si tu souhaites tester un exemplaire fraîchement soudé en SSH avant de le verrouiller :
+1. Flashe `dist/images/coucou-pi3b-dev-v*.img.xz` avec un utilisateur SSH `pi` *(ne pas utiliser `coucou`, réservé au compte système `nologin`)* et branche un **câble Ethernet RJ45** (aucun Wi-Fi perso sur la SD).
+2. Lance :
    ```bash
-   ./scripts/manufacture-box.sh coucou@coucou-proto-1.local
+   ./scripts/manufacture-box.sh pi@coucou-proto-1.local
    ```
-   Le script enchaîne automatiquement :
-   - Vérification de l’alimentation (`vcgencmd get_throttled == 0x0`) et de la partition `/data`,
-   - Les **5 self-tests** embarqués (`crypto`, `SQLite WAL`, `iroh QUIC`, `OTA rollback`, `Wi-Fi 2,4 GHz`),
-   - Les **tests matériels interactifs** (anneau LED 8 couleurs, haut-parleur 5 W, boutons Rouge/Vert, lecteur NFC PN532),
-   - Remise à zéro propre de `/data` et génération de l’identité unique de cette boîte (`Coucou-XXXX`),
-   - Génération et ouverture de la **fiche A6 prête à imprimer** (`dist/stickers/coucou-Coucou-XXXX.pdf`) :
-     - **Haut :** autocollant QR à découper et coller **sous le boîtier Teko 215P.5**,
-     - **Bas :** carte mémo 3 étapes pour les parents à glisser dans la boîte cadeau.
-   - Verrouillage production final sur confirmation (`y`) : coupe SSH/Avahi, active le pare-feu `nftables` zéro port entrant et active **`OverlayFS` en lecture seule sur `/`**.
-
-> **Note sur le prototype actuel :** si ta carte SD prototype initiale n’a que 2 partitions (`/boot/firmware` et `/`), le script de verrouillage te protégera automatiquement en refusant d’activer `OverlayFS` (pour éviter que `/data` finisse en RAM). Il suffira de flasher l’image 3 partitions construite avec `make build-image PROFILE=dev` puis de lancer `./scripts/manufacture-box.sh`.
+   Le script vérifie l’alimentation (`throttled=0x0`), les 5 self-tests, les périphériques (LEDs, HP, boutons, NFC), nettoie `/data`, puis te propose le verrouillage production final (`OverlayFS` + coupure SSH/Avahi).
 
 ---
 
-## 3. Système d’auto-update OTA (A/B slots + Ed25519)
+## 4. Système d’auto-update OTA (A/B slots + Ed25519)
 
 ### Configuration initiale (une seule fois)
 Génère ta paire de clés Ed25519 de mainteneur et épingle la clé publique dans `device/src/ota_updater.rs` :
@@ -88,12 +95,12 @@ make ota-keygen
 
 ---
 
-## 4. Distribuer l’app compagnon iOS via TestFlight
+## 5. Distribuer l’app compagnon iOS via TestFlight
 
 Le projet utilise directement le pipeline Helvet configuré pour Team **`7Q735N778K`** et Bundle ID **`ch.helvet.coucou.ios`**.
 
 ### Pré-requis App Store Connect (une seule fois)
-1. Crée l’app **`Coucou`** (`ch.helvet.coucou.ios`) dans [App Store Connect](https://appstoreconnect.apple.com/apps).
+1. Crée l’app (`ch.helvet.coucou.ios`, ex. *Coucou — Boîte vocale*) dans [App Store Connect](https://appstoreconnect.apple.com/apps).
 2. Vérifie que ta clé API App Store Connect Helvet est en place (`~/.appstoreconnect/helvet.env` + `~/.appstoreconnect/private_keys/AuthKey_*.p8`) :
    ```bash
    make release-ios-check
@@ -117,13 +124,16 @@ make release-ios
 
 ---
 
-## 5. Dépannage terrain (sans ordinateur)
+## 6. Dépannage terrain (100 % sans ordinateur)
 
 - **Changer de Wi-Fi chez les parents (vacances, changement de box) :**
-  Maintenir les boutons **Rouge + Vert ensemble pendant 5 secondes** → l’anneau passe au **bleu** pendant 3 minutes → scanner le QR sous la boîte depuis l’app Coucou → choisir le nouveau Wi-Fi 2,4 GHz.
+  Maintenir **Rouge + Vert pendant 5 secondes** → l’anneau scintille en **bleu** → ouvrir l’app Coucou → sélectionner la boîte → vérifier les **2 couleurs** et appuyer sur **Vert** → choisir le nouveau Wi-Fi 2,4 GHz. *(Contacts et messages intacts.)*
+- **Réinitialisation d’usine physique autonome (changement de téléphone Admin ou don de la boîte) :**
+  1. Maintenir **Rouge + Vert pendant 15 secondes** *(à partir de 6 s, une jauge rouge se remplit LED par LED jusqu’au carillon à 15 s)*.
+  2. Relâcher les deux boutons : l’anneau clignote en rouge pendant 15 secondes.
+  3. Appuyer dans l’ordre exact : **`Rouge → Vert → Vert → Rouge`** *(chaque bon appui éclaire un quart de l’anneau en blanc ; toute erreur ou expiration annule sans rien effacer)*.
+  4. Au 4e appui, la boîte efface `/data` (contacts, messages, identité) tout en gardant le logiciel intact, et redémarre comme neuve en ~2 secondes.
 - **Un enfant a perdu une carte photo NFC :**
   Dans l’app parent (**Mes boîtes → Contact → Associer une carte photo NFC**), poser simplement un nouvel autocollant NTAG215 vierge sur l’anneau : l’ancien tag est remplacé instantanément.
 - **Coupure de courant brutale :**
   Rebrancher simplement la prise — l’OS est en lecture seule (`OverlayFS`) et SQLite est en mode WAL sur `/data`. La boîte redémarre en ~20 s et vide automatiquement sa file d’attente dès le retour du Wi-Fi.
-- **Re-flasher complètement une boîte :**
-  Flasher une carte SD neuve avec `make build-image`, puis refaire `./scripts/manufacture-box.sh` et recoller le nouvel autocollant QR sous le boîtier.

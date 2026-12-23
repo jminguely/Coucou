@@ -4,6 +4,7 @@
 //! - Confirms healthy OTA A/B boot + sends `systemd` `READY=1` / `WATCHDOG=1`
 //! - Runs hourly 7-day retention janitor + capped exponential outbox backoff
 //! - On Linux, drives the 20 ms hardware event loop (GPIO 17/27, PN532 I2C, WS2812 SPI0, ALSA/SD)
+//! - Handles autonomous physical factory reset (`15s Red+Green` then `R -> G -> G -> R`)
 
 use std::fs;
 use std::path::Path;
@@ -12,9 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coucou_core::{
     Result,
-    ble::BoxSetupQr,
     crypto::DeviceKind,
-    storage::{CoucouStore, write_file_atomic},
+    storage::CoucouStore,
     transport::{AdminHookEvent, CoucouNode, TransportMode},
 };
 
@@ -96,38 +96,41 @@ impl ClockHal for SystemClockHal {
     }
 }
 
-/// Loads or generates `/data/identity/setup_qr.secret` so the factory underside QR
-/// and the live BlueZ BLE handshake gate always share the exact same 128-bit secret.
-pub fn load_or_create_setup_qr(
-    data_dir: &Path,
-    identity: &coucou_core::crypto::DeviceIdentity,
-) -> Result<BoxSetupQr> {
-    let secret_path = data_dir.join("identity/setup_qr.secret");
+/// Computes the deterministic short BLE advertising name (`Coucou-XXXX`) from the box NodeId.
+pub fn box_ble_name(identity: &coucou_core::crypto::DeviceIdentity) -> String {
     let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
-    let ble_name = format!("Coucou-{short}");
+    format!("Coucou-{short}")
+}
 
-    let secret: [u8; 16] = if secret_path.exists() {
-        fs::read(&secret_path)?
-            .try_into()
-            .map_err(|_| coucou_core::CoucouError::Storage("corrupt setup_qr.secret".into()))?
-    } else {
-        let fresh = BoxSetupQr::generate(ble_name.clone(), identity);
-        write_file_atomic(&secret_path, &fresh.secret)?;
-        fresh.secret
-    };
-
-    Ok(BoxSetupQr {
-        ble_name,
-        box_x25519_pk: identity.x25519_public_bytes(),
-        secret,
-    })
+/// Wipes all user data (`db`, `blobs`, `identity`) under `data_dir` while strictly preserving `app/`.
+pub fn wipe_user_data_for_factory_reset(data_dir: &Path) -> Result<()> {
+    for rel in [
+        "db",
+        "blobs/inbox",
+        "blobs/outbox",
+        "blobs/labels",
+        "identity",
+    ] {
+        let dir = data_dir.join(rel);
+        if dir.exists() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs the production Coucou daemon rooted at `data_dir` (e.g., `/data`).
 pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     let serial = read_hardware_serial();
     let (net_store, identity) = CoucouStore::open(data_dir, &serial, None)?;
-    let setup_qr = load_or_create_setup_qr(data_dir, &identity)?;
+    let ble_name = box_ble_name(&identity);
     let settings = net_store.get_settings()?;
     let purged = net_store.run_retention_janitor(SystemClockHal::default().now_utc_secs())?;
     if purged > 0 {
@@ -159,10 +162,10 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         "coucou-device: '{}' online (NodeId {}…, BLE={})",
         settings.box_name,
         &identity.node_id_hex()[..12],
-        setup_qr.ble_name
+        ble_name
     );
 
-    // Spawn periodic systemd watchdog + hourly retention janitor + 6h HTTPS OTA poller
+    // Spawn periodic systemd watchdog + hourly retention janitor
     let janitor_store = Arc::clone(&net_store);
     tokio::spawn(async move {
         let mut watchdog_tick = tokio::time::interval(Duration::from_secs(10));
@@ -192,7 +195,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
             data_dir,
             &serial,
             identity,
-            setup_qr,
+            ble_name,
             Arc::clone(&net_store),
             Arc::clone(&node),
             admin_rx,
@@ -203,7 +206,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (setup_qr, admin_rx);
+        let _ = (ble_name, admin_rx);
         println!("coucou-device: running headless network-only daemon (Ctrl-C to exit)");
         let _ = tokio::signal::ctrl_c().await;
     }
@@ -221,7 +224,7 @@ async fn run_linux_hardware_loop(
     data_dir: &Path,
     serial: &str,
     identity: coucou_core::crypto::DeviceIdentity,
-    setup_qr: BoxSetupQr,
+    ble_name: String,
     net_store: Arc<Mutex<CoucouStore>>,
     node: Arc<CoucouNode>,
     mut admin_rx: tokio::sync::mpsc::UnboundedReceiver<AdminHookEvent>,
@@ -229,13 +232,12 @@ async fn run_linux_hardware_loop(
 ) -> Result<()> {
     use crate::drivers::{
         audio_alsa::LinuxAlsaAudio,
-        ble_bluez::{BlePeripheralEvent, LinuxBluezBle},
+        ble_bluez::{BleControlCmd, BlePeripheralEvent, LinuxBluezBle},
         gpio_buttons::LinuxGpioButtons,
         pn532_i2c::LinuxPn532I2c,
         ws2812_spi::LinuxWs2812Spi,
     };
-    use crate::hal::{LedPattern, LedRingHal};
-    use crate::state_machine::{BoxEvent, CoucouBoxController};
+    use crate::state_machine::{BoxAction, BoxEvent, CoucouBoxController};
 
     let (ctrl_store, _) = CoucouStore::open(data_dir, serial, Some(identity.clone()))?;
     let leds = LinuxWs2812Spi::open()?;
@@ -244,10 +246,9 @@ async fn run_linux_hardware_loop(
     let addr_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
         serde_json::to_string(&node_for_ble.addr()).unwrap_or_default()
     });
-    let (ble, mut ble_events) = LinuxBluezBle::spawn(
-        setup_qr.ble_name.clone(),
+    let (ble, ble_ctrl_tx, mut ble_events) = LinuxBluezBle::spawn(
+        ble_name,
         identity.clone(),
-        setup_qr.secret,
         net_store,
         addr_provider,
     );
@@ -287,6 +288,7 @@ async fn run_linux_hardware_loop(
     let loop_start = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut tick_count: u64 = 0;
+    let mut factory_reset_requested = false;
 
     println!(
         "coucou-device: hardware loop active (state={:?}, peers={}, nfc_cards={}, unread={})",
@@ -296,12 +298,50 @@ async fn run_linux_hardware_loop(
         seen_unread.len()
     );
 
+    let dispatch_actions = |actions: Vec<BoxAction>,
+                            ble_tx: &tokio::sync::mpsc::UnboundedSender<BleControlCmd>,
+                            reset_flag: &mut bool| {
+        for a in actions {
+            println!("  [ACT] {a:?}");
+            match a {
+                BoxAction::BlePairingConfirmed => {
+                    let _ = ble_tx.send(BleControlCmd::ConfirmPairing);
+                }
+                BoxAction::BlePairingRejected => {
+                    let _ = ble_tx.send(BleControlCmd::RejectPairing);
+                }
+                BoxAction::FactoryResetTriggered => {
+                    *reset_flag = true;
+                }
+                _ => {}
+            }
+        }
+    };
+
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     loop {
+        if factory_reset_requested {
+            println!("coucou-device: PHYSICAL FACTORY RESET confirmed (15s + R-G-G-R) — wiping /data user state!");
+            let _ = wipe_user_data_for_factory_reset(data_dir);
+            let _ = std::process::Command::new("sync").status();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            break;
+        }
+
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             Some(ble_ev) = ble_events.recv() => {
                 match ble_ev {
+                    BlePeripheralEvent::PairingRequested { left, right } => {
+                        println!(
+                            "  [BLE] Incoming pairing -> displaying 2-color SAS: {} & {} (press Green to confirm)",
+                            left.french_name(),
+                            right.french_name()
+                        );
+                        if let Ok(actions) = controller.handle(BoxEvent::BlePairingRequested { left, right }) {
+                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                        }
+                    }
                     BlePeripheralEvent::AdminEnrolled { admin_name, box_name } => {
                         println!("  [BLE] Admin '{admin_name}' enrolled for '{box_name}'");
                     }
@@ -322,8 +362,8 @@ async fn run_linux_hardware_loop(
                         let _ = controller.handle(BoxEvent::AdminCancelNfcPairing);
                     }
                     AdminHookEvent::PreviewLedColor(color) => {
-                        println!("  [ADMIN] Live LED preview: {}", color.id());
-                        controller.leds_mut().show(LedPattern::CardSelected { color }, 35);
+                        println!("  [ADMIN] Live 4s LED color preview (with smooth fade): {}", color.id());
+                        let _ = controller.handle(BoxEvent::AdminPreviewColor { color });
                     }
                 }
             }
@@ -338,15 +378,13 @@ async fn run_linux_hardware_loop(
                                     println!("  [NFC] Card placed: {uid} -> {} ({})", peer.display_name, peer.color.id());
                                 }
                                 _ => {
-                                    println!("  [NFC] Unassigned card placed: {uid} (use --assign-nfc {uid} to bind it)");
+                                    println!("  [NFC] Unassigned card placed: {uid}");
                                 }
                             }
                         }
                         last_uid = Some(uid.clone());
                         if let Ok(actions) = controller.handle(BoxEvent::NfcCardPresent { uid }) {
-                            for a in actions {
-                                println!("  [ACT] {a:?}");
-                            }
+                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
                         }
                     }
                     None => {
@@ -367,22 +405,18 @@ async fn run_linux_hardware_loop(
                 tick_count = tick_count.wrapping_add(1);
                 let now_ms = loop_start.elapsed().as_millis() as u64;
 
-                // 1. Poll debounced arcade buttons every 20 ms (real monotonic ms, never blocked by I2C!)
+                // 1. Poll debounced arcade buttons every 20 ms
                 let (red_edge, green_edge) = buttons.poll(now_ms);
                 if let Some(pressed) = red_edge {
                     println!("  [BTN] Red (Parler): {}", if pressed { "PRESSED" } else { "RELEASED" });
                     if let Ok(actions) = controller.handle(if pressed { BoxEvent::RedPressed } else { BoxEvent::RedReleased }) {
-                        for a in actions {
-                            println!("  [ACT] {a:?}");
-                        }
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
                     }
                 }
                 if let Some(pressed) = green_edge {
                     println!("  [BTN] Green (Écouter): {}", if pressed { "PRESSED" } else { "RELEASED" });
                     if let Ok(actions) = controller.handle(if pressed { BoxEvent::GreenPressed } else { BoxEvent::GreenReleased }) {
-                        for a in actions {
-                            println!("  [ACT] {a:?}");
-                        }
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
                     }
                 }
 
@@ -413,9 +447,11 @@ async fn run_linux_hardware_loop(
                     }
                 }
 
-                // 3. Advance state machine timers & smooth circular LED animations every 100 ms
+                // 3. Advance state machine timers & smooth 10 Hz LED animations every 100 ms
                 if tick_count % 5 == 0 {
-                    let _ = controller.handle(BoxEvent::Tick);
+                    if let Ok(actions) = controller.handle(BoxEvent::Tick) {
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                    }
 
                     // Track continuous Idle duration so staged OTA restarts only when untouched >= 5 min.
                     if matches!(controller.state(), crate::state_machine::BoxState::Idle) {

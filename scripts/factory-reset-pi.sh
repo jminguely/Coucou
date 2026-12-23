@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Deploy latest Pi 3B binary, ensure BlueZ/Wi-Fi/I2C policies, wipe /data to factory state,
-# restart coucou-device.service, and open the factory underside QR code PNG on macOS.
+# and restart coucou-device.service (zero-QR out-of-the-box mode).
 #
-# Usage: ./scripts/factory-reset-pi.sh [coucou@coucou-proto-1.local]
+# Usage: ./scripts/factory-reset-pi.sh [pi@coucou-proto-1.local]
 
 set -euo pipefail
 
-TARGET="${1:-coucou@coucou-proto-1.local}"
+TARGET="${1:-pi@coucou-proto-1.local}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${REPO_ROOT}/dist/pi3b/coucou-device"
 
@@ -23,7 +23,8 @@ cat >"${REMOTE_SCRIPT}" <<'REMOTE_EOF'
 set -euo pipefail
 
 systemctl stop coucou-device || true
-install -m 0755 -o coucou -g coucou /home/coucou/coucou-device.new /data/app/slot_a/coucou-device
+install -m 0755 -o coucou -g coucou /tmp/coucou-device.new /data/app/slot_a/coucou-device
+rm -f /tmp/coucou-device.new
 ln -sfn slot_a /data/app/current
 
 raspi-config nonint do_i2c 0 || true
@@ -66,42 +67,23 @@ systemctl reload dbus || true
 systemctl enable --now hciuart 2>/dev/null || true
 systemctl restart bluetooth || true
 sleep 2
-bluetoothctl list || true
-rfkill list || true
 
 rm -rf /data/db/* /data/blobs/inbox/* /data/blobs/outbox/* /data/blobs/labels/* /data/identity/*
 chown -R coucou:coucou /data
 chmod 0700 /data/identity
 
-sudo -u coucou /data/app/current/coucou-device --print-setup-qr --data-dir /data | tee /tmp/coucou-setup-qr.txt
+sudo -u coucou /data/app/current/coucou-device --print-id --data-dir /data
 sync
 systemctl restart coucou-device
-sleep 3
+sleep 2
 journalctl -u coucou-device -n 15 --no-pager || true
 REMOTE_EOF
 
 echo "==> 1. Uploading coucou-device & factory reset helper to ${TARGET}..."
-scp "${BIN}" "${TARGET}:~/coucou-device.new"
+scp "${BIN}" "${TARGET}:/tmp/coucou-device.new"
 scp "${REMOTE_SCRIPT}" "${TARGET}:/tmp/coucou-reset.sh"
 
 echo "==> 2. Running factory reset on Raspberry Pi 3B (enter Pi sudo password if prompted)..."
 ssh -t "${TARGET}" 'chmod +x /tmp/coucou-reset.sh && sudo /tmp/coucou-reset.sh && rm -f /tmp/coucou-reset.sh'
 
-echo "==> 3. Fetching factory QR URI & opening scannable QR image on macOS..."
-QR_URI="$(ssh "${TARGET}" "grep '^QR URI' /tmp/coucou-setup-qr.txt | sed 's/^QR URI   : //'")"
-if [[ -n "${QR_URI}" ]]; then
-    echo "QR URI: ${QR_URI}"
-    swift -e 'import CoreImage
-import AppKit
-let s = CommandLine.arguments[1]
-let f = CIFilter(name: "CIQRCodeGenerator")!
-f.setValue(s.data(using: .utf8), forKey: "inputMessage")
-f.setValue("M", forKey: "inputCorrectionLevel")
-let img = f.outputImage!.transformed(by: .init(scaleX: 10, y: 10))
-let rep = NSBitmapImageRep(ciImage: img)
-try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/tmp/coucou-qr.png"))' "${QR_URI}"
-    open /tmp/coucou-qr.png
-    echo "Done! Scan the opened QR code with your iPhone Coucou app (ring should be BLE Blue)."
-else
-    echo "Warning: could not extract QR URI from /tmp/coucou-setup-qr.txt" >&2
-fi
+echo "Done! Hold Red + Green 5 seconds on the box, then pair from the Coucou iPhone app (zero QR!)."

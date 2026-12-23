@@ -206,14 +206,7 @@ final class LiveSimulatorStore: ObservableObject {
         }
     }
 
-    func copySetupQr() {
-        guard let qr = snapshot?.setupQrUri else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(qr, forType: .string)
-        statusBanner = "QR d'installation copié ! Collez-le dans CoucouIOS (iPhone Simulator) à l'étape 2."
-    }
-
-    // MARK: - Integrated Companion Client Actions (Real Rust iroh + BLE Loopback)
+    // MARK: - Integrated Companion Client Actions (Real Rust iroh + Zero-QR BLE Loopback)
 
     func runRealBleOnboarding(wifiSsid: String, wifiPassword: String, boxName: String) {
         guard let box, let companion, let snap = snapshot, let port = snap.bleLoopbackPort else {
@@ -221,16 +214,27 @@ final class LiveSimulatorStore: ObservableObject {
             return
         }
         do {
-            // Strip optional `&sim_port=...` only if needed — BoxSetupQr::from_uri ignores unknown params.
+            if !snap.bleAdvertising {
+                try box.triggerBleSetup()
+            }
+            // Auto-confirm physical Green press once the 2-color SAS arrives during quick test
+            DispatchQueue.global().async {
+                for _ in 0..<40 {
+                    if let s = try? box.snapshot(), s.isAwaitingBleConfirm {
+                        _ = try? box.pressGreen()
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
             let enrolled = try companion.onboardBoxViaLoopback(
                 loopbackPort: port,
-                setupQrUri: snap.setupQrUri,
                 wifiSsid: wifiSsid,
                 wifiPassphrase: wifiPassword,
                 boxName: boxName
             )
             try box.assignNfcCard(uid: "04MAMAN001", peerNodeIdHex: companion.nodeIdHex())
-            statusBanner = "Maman (test intégré) appairée à « \(enrolled.displayName) » + carte NFC Maman prête !"
+            statusBanner = "Maman (test intégré) appairée sans QR à « \(enrolled.displayName) » + carte NFC prête !"
             refresh()
         } catch {
             statusBanner = "Échec BLE : \(error.localizedDescription)"
@@ -338,7 +342,7 @@ struct LiveSimulatorWorkspaceView: View {
                 ZStack {
                     ForEach(0..<12, id: \.self) { i in
                         Circle()
-                            .fill(ringColor(for: snap.led))
+                            .fill(ledDotColor(for: snap.led, index: i))
                             .frame(width: 14, height: 14)
                             .offset(y: -60)
                             .rotationEffect(.degrees(Double(i) * 30))
@@ -360,6 +364,24 @@ struct LiveSimulatorWorkspaceView: View {
                     .frame(width: 112)
                 }
                 .frame(width: 160, height: 160)
+
+                if snap.isAwaitingBleConfirm {
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.title2)
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Confirmation BLE (2 couleurs)")
+                                .font(.subheadline.bold())
+                            Text("Appuyez sur Vert (Écouter) pour confirmer ou Rouge (Parler) pour refuser.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(12)
+                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                }
 
                 // Highlighted Blank NFC Card Tap Banner whenever box is in NfcPairingMode!
                 if snap.isNfcPairing {
@@ -522,13 +544,13 @@ struct LiveSimulatorWorkspaceView: View {
                             .foregroundStyle(.green)
                     }
 
-                    Button { store.copySetupQr() } label: {
-                        Label("Copier le QR d'installation", systemImage: "qrcode")
+                    Button { store.triggerBleCombo() } label: {
+                        Label("Maintenir Rouge + Vert 5 s (Mode BLE)", systemImage: "antenna.radiowaves.left.and.right")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
 
-                    Text("Collez ce QR dans CoucouIOS → Étape 2. Votre prénom d'iPhone s'enregistrera dans cette boîte et vous pourrez associer sa carte photo NFC !")
+                    Text("BLE : \(snap.bleName) (\(snap.bleAdvertising ? "actif" : "coupé")). Cliquez ci-dessus puis lancez l'assistant dans CoucouIOS (sans QR code !).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -639,13 +661,30 @@ struct LiveSimulatorWorkspaceView: View {
         .frame(width: 360)
     }
 
+    private func ledDotColor(for led: FfiLedVisualState, index: Int) -> Color {
+        if led.patternName == "ble_confirm_duo", let left = led.sasLeft, let right = led.sasRight {
+            return index < 6 ? sasSwiftColor(right) : sasSwiftColor(left)
+        }
+        return ringColor(for: led)
+    }
+
+    private func sasSwiftColor(_ c: FfiSasColor) -> Color {
+        switch c {
+        case .red: Color(red: 0.92, green: 0.16, blue: 0.14)
+        case .yellow: Color(red: 0.95, green: 0.74, blue: 0.05)
+        case .green: Color(red: 0.10, green: 0.74, blue: 0.28)
+        case .blue: Color(red: 0.12, green: 0.44, blue: 0.96)
+        case .purple: Color(red: 0.62, green: 0.20, blue: 0.92)
+        }
+    }
+
     private func ringColor(for led: FfiLedVisualState) -> Color {
         switch led.patternName {
         case "ble_blue": return Color(red: 0.12, green: 0.40, blue: 0.72)
-        case "recording_red": return Color(red: 0.85, green: 0.22, blue: 0.16)
+        case "recording_red", "factory_reset_hold", "factory_reset_confirm": return Color(red: 0.85, green: 0.22, blue: 0.16)
         case "idle_offline": return Color.orange
         case "sent_confirm", "playing_green": return Color(red: 0.10, green: 0.50, blue: 0.27)
-        case "card_selected", "unread_pulse", "nfc_pairing":
+        case "card_selected", "color_preview", "unread_pulse", "nfc_pairing":
             if let c = led.color { return swiftColor(c) }
             return Color.green
         default: return Color.green.opacity(0.45)

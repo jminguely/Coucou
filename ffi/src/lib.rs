@@ -8,8 +8,8 @@ use coucou_core::{
     CoucouError,
     audio::{SAMPLE_RATE_HZ, decode_audio_pcm_v1, encode_audio_pcm_v1, extract_waveform_peaks, normalize_pcm_i16},
     ble::{
-        BleCommand, BleHandshakeGate, BleResponse, BleSession, BoxSetupQr, WifiNetworkInfo,
-        initiate_ble_handshake,
+        BLE_CONFIRM_TIMEOUT_SECS, BleClientHandshake, BleCommand, BleHandshakeGate, BleResponse,
+        BleSession, SasColor, WifiNetworkInfo,
     },
     crypto::{AckStatus, DeviceIdentity, DeviceKind},
     protocol::{AdminCommand, AdminResult, BoxSettings, ContactColor, InvitePayload, PeerRole},
@@ -187,10 +187,50 @@ pub struct FfiWifiNetwork {
     pub secured: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSasColor {
+    Red,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl From<SasColor> for FfiSasColor {
+    fn from(c: SasColor) -> Self {
+        match c {
+            SasColor::Red => Self::Red,
+            SasColor::Yellow => Self::Yellow,
+            SasColor::Green => Self::Green,
+            SasColor::Blue => Self::Blue,
+            SasColor::Purple => Self::Purple,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBleHandshakeChallenge {
+    pub left_color: FfiSasColor,
+    pub right_color: FfiSasColor,
+    pub colors_label: String,
+    pub box_node_id_hex: String,
+    pub box_name: String,
+    pub has_existing_admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBleConfirmStatus {
+    Pending,
+    Accepted,
+    Rejected { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiLedVisualState {
     pub pattern_name: String,
     pub color: Option<FfiContactColor>,
+    pub sas_left: Option<FfiSasColor>,
+    pub sas_right: Option<FfiSasColor>,
     pub brightness_pct: u8,
 }
 
@@ -205,9 +245,9 @@ pub struct FfiPlaybackAudio {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiBoxSnapshot {
     pub box_name: String,
+    pub ble_name: String,
     pub node_id_hex: String,
     pub iroh_addr_json: String,
-    pub setup_qr_uri: String,
     pub ble_loopback_port: Option<u16>,
     pub sim_http_port: Option<u16>,
     pub state_label: String,
@@ -215,6 +255,7 @@ pub struct FfiBoxSnapshot {
     pub wifi_online: bool,
     pub wifi_ssid: Option<String>,
     pub ble_advertising: bool,
+    pub is_awaiting_ble_confirm: bool,
     pub is_nfc_pairing: bool,
     pub nfc_pairing_peer_name: Option<String>,
     pub amp_shutdown: bool,
@@ -344,14 +385,23 @@ impl ClockHal for SimClock {
 
 type SimController = CoucouBoxController<SimLedRing, SimAudio, SimBle, SimClock>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimBleConfirmState {
+    None,
+    Pending { expires_at_utc: i64 },
+    Accepted,
+    Rejected { reason: String },
+}
+
 struct SimBoxInner {
     data_dir: String,
     hardware_serial: String,
     identity: DeviceIdentity,
+    ble_name: String,
     controller: SimController,
-    qr: BoxSetupQr,
     ble_gate: BleHandshakeGate,
     ble_session: Option<BleSession>,
+    ble_confirm_state: SimBleConfirmState,
     ble_loopback_port: Option<u16>,
     sim_http_port: Option<u16>,
     last_box_recorded_pcm: Option<Vec<i16>>,
@@ -415,8 +465,8 @@ impl CoucouBoxSimulator {
         ))?;
 
         let short_id = &identity.node_id_hex()[..4].to_ascii_uppercase();
-        let qr = BoxSetupQr::generate(format!("Coucou-{short_id}"), &identity);
-        let ble_gate = BleHandshakeGate::new(&identity, qr.secret);
+        let ble_name = format!("Coucou-{short_id}");
+        let ble_gate = BleHandshakeGate::new(&identity);
 
         let controller = CoucouBoxController::new(
             identity.clone(),
@@ -431,10 +481,11 @@ impl CoucouBoxSimulator {
             data_dir,
             hardware_serial,
             identity,
+            ble_name,
             controller,
-            qr,
             ble_gate,
             ble_session: None,
+            ble_confirm_state: SimBleConfirmState::None,
             ble_loopback_port: None,
             sim_http_port: None,
             last_box_recorded_pcm: None,
@@ -487,11 +538,10 @@ impl CoucouBoxSimulator {
             .collect();
 
         let iroh_addr_json = serde_json::to_string(&self.node.addr()).unwrap_or_default();
-        let (pattern_name, led_color) = led_pattern_meta(guard.controller.leds().pattern);
-        let setup_qr_uri = match guard.sim_http_port {
-            Some(p) => format!("{}&sim_port={p}", guard.qr.to_uri()),
-            None => guard.qr.to_uri(),
-        };
+        let (pattern_name, led_color, sas_left, sas_right) =
+            led_pattern_meta(guard.controller.leds().pattern);
+        let is_awaiting_ble_confirm =
+            matches!(guard.controller.state(), BoxState::BleAwaitingConfirm { .. });
         let (is_nfc_pairing, nfc_pairing_peer_name) = match guard.controller.state() {
             BoxState::NfcPairingMode { peer_node_id, .. } => {
                 let name = st
@@ -506,20 +556,23 @@ impl CoucouBoxSimulator {
 
         Ok(FfiBoxSnapshot {
             box_name: settings.box_name,
+            ble_name: guard.ble_name.clone(),
             node_id_hex: guard.identity.node_id_hex(),
             iroh_addr_json,
-            setup_qr_uri,
             ble_loopback_port: guard.ble_loopback_port,
             sim_http_port: guard.sim_http_port,
             state_label: state_label(guard.controller.state()),
             led: FfiLedVisualState {
                 pattern_name,
                 color: led_color.map(Into::into),
+                sas_left: sas_left.map(Into::into),
+                sas_right: sas_right.map(Into::into),
                 brightness_pct: guard.controller.leds().brightness_pct,
             },
             wifi_online: guard.wifi_online,
             wifi_ssid: guard.wifi_ssid.clone(),
             ble_advertising: guard.controller.ble().is_advertising(),
+            is_awaiting_ble_confirm,
             is_nfc_pairing,
             nfc_pairing_peer_name,
             amp_shutdown: guard.controller.audio().amp_shutdown,
@@ -558,7 +611,17 @@ impl CoucouBoxSimulator {
 
     pub fn press_red(&self) -> Result<(), FfiError> {
         let mut guard = lock_inner(&self.inner)?;
-        guard.controller.handle(BoxEvent::RedPressed)?;
+        let actions = guard.controller.handle(BoxEvent::RedPressed)?;
+        for a in actions {
+            if matches!(a, coucou_device::state_machine::BoxAction::BlePairingRejected) {
+                guard.ble_confirm_state = SimBleConfirmState::Rejected {
+                    reason: "Appairage refusé via bouton Rouge.".into(),
+                };
+                guard.ble_gate.record_failure(now_unix_secs());
+                guard.push_log("BLE: Appairage refusé sur la boîte (bouton Rouge)");
+                return Ok(());
+            }
+        }
         if guard.controller.audio().recording {
             guard.push_log("Parler maintenu — ampli SD coupé (anti-larsen) + micro ouvert");
         } else {
@@ -595,30 +658,41 @@ impl CoucouBoxSimulator {
         let actions = guard.controller.handle(BoxEvent::GreenPressed)?;
         guard.controller.handle(BoxEvent::GreenReleased)?;
 
-        if let Some(coucou_device::state_machine::BoxAction::MessagePlayed { msg_id, sender_id }) =
-            actions.into_iter().next()
-        {
-            let speaker_name = guard
-                .controller
-                .store()
-                .get_peer(&sender_id)?
-                .map(|p| p.display_name)
-                .unwrap_or_else(|| "Contact".into());
-            let raw = guard.controller.store().read_inbox_audio(msg_id)?;
-            let pcm_i16 = decode_audio_pcm_v1(&raw).unwrap_or_default();
-            guard.push_log(format!(
-                "Écouter : lecture du vocal de {speaker_name} (réponse rapide 15 s ouverte)"
-            ));
-            Ok(Some(FfiPlaybackAudio {
-                msg_id: msg_id.to_string(),
-                speaker_name,
-                sample_rate_hz: SAMPLE_RATE_HZ,
-                pcm_i16,
-            }))
-        } else {
-            guard.push_log("Écouter : aucun message à lire");
-            Ok(None)
+        for action in actions {
+            match action {
+                coucou_device::state_machine::BoxAction::BlePairingConfirmed => {
+                    guard.ble_confirm_state = SimBleConfirmState::Accepted;
+                    guard.ble_gate.reset_failures();
+                    if let Some(sess) = guard.ble_session.as_mut() {
+                        sess.mark_confirmed();
+                    }
+                    guard.push_log("BLE: Bouton Vert pressé — duo de couleurs confirmé !");
+                    return Ok(None);
+                }
+                coucou_device::state_machine::BoxAction::MessagePlayed { msg_id, sender_id } => {
+                    let speaker_name = guard
+                        .controller
+                        .store()
+                        .get_peer(&sender_id)?
+                        .map(|p| p.display_name)
+                        .unwrap_or_else(|| "Contact".into());
+                    let raw = guard.controller.store().read_inbox_audio(msg_id)?;
+                    let pcm_i16 = decode_audio_pcm_v1(&raw).unwrap_or_default();
+                    guard.push_log(format!(
+                        "Écouter : lecture du vocal de {speaker_name} (réponse rapide 15 s ouverte)"
+                    ));
+                    return Ok(Some(FfiPlaybackAudio {
+                        msg_id: msg_id.to_string(),
+                        speaker_name,
+                        sample_rate_hz: SAMPLE_RATE_HZ,
+                        pcm_i16,
+                    }));
+                }
+                _ => {}
+            }
         }
+        guard.push_log("Écouter : aucun message à lire");
+        Ok(None)
     }
 
     pub fn tick(&self, advance_ms: u64) -> Result<(), FfiError> {
@@ -834,15 +908,11 @@ impl CoucouBoxSimulator {
 
                         let reply = if !handshake_done {
                             match handle_ble_hello_internal(&state_ref, &payload) {
-                                Ok(()) => {
+                                Ok(reply_bytes) => {
                                     handshake_done = true;
-                                    vec![0x00] // OK
+                                    reply_bytes
                                 }
-                                Err(e) => {
-                                    let mut err_buf = vec![0x01];
-                                    err_buf.extend_from_slice(e.to_string().as_bytes());
-                                    err_buf
-                                }
+                                Err(e) => BleHandshakeGate::encode_error_reply(&e),
                             }
                         } else {
                             match handle_ble_cmd_internal(&state_ref, &payload) {
@@ -957,8 +1027,7 @@ fn dispatch_sim_http(
     body: &[u8],
     inner: &Arc<Mutex<SimBoxInner>>,
 ) -> (u16, String) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use subtle::ConstantTimeEq;
+    use base64::Engine as _;
 
     match (method, path) {
         ("GET", "/sim/status") => {
@@ -988,9 +1057,11 @@ fn dispatch_sim_http(
             let is_pairing = matches!(guard.controller.state(), BoxState::NfcPairingMode { .. });
             let out = serde_json::json!({
                 "box_name": settings.box_name,
+                "ble_name": guard.ble_name,
                 "box_node_id_hex": guard.identity.node_id_hex(),
                 "wifi_online": guard.wifi_online,
                 "wifi_ssid": guard.wifi_ssid,
+                "ble_advertising": guard.controller.ble().is_advertising(),
                 "is_nfc_pairing": is_pairing,
                 "peers": peer_json,
             });
@@ -999,7 +1070,6 @@ fn dispatch_sim_http(
         ("POST", "/sim/enroll") => {
             #[derive(serde::Deserialize)]
             struct EnrollReq {
-                qr_secret_b64: String,
                 admin_name: String,
                 wifi_ssid: String,
                 wifi_pass: String,
@@ -1011,12 +1081,13 @@ fn dispatch_sim_http(
             let Ok(mut guard) = lock_inner(inner) else {
                 return (500, r#"{"error":"lock"}"#.into());
             };
-            let decoded_secret = URL_SAFE_NO_PAD.decode(&req.qr_secret_b64).unwrap_or_default();
-            if decoded_secret.len() != 16
-                || !bool::from(decoded_secret.as_slice().ct_eq(&guard.qr.secret))
-            {
-                guard.push_log("BLE Simulator: secret QR invalide rejeté");
-                return (401, r#"{"error":"QR code invalide pour cette boîte."}"#.into());
+            if !guard.controller.ble().is_advertising() {
+                guard.push_log("BLE Simulator: rejeté — maintenez Rouge+Vert 5 s d'abord");
+                return (
+                    401,
+                    r#"{"error":"Activez d'abord le mode réglage sur la boîte (Rouge+Vert 5 s)."}"#
+                        .into(),
+                );
             }
             if req.wifi_pass.len() < 8 {
                 guard.push_log("BLE Simulator: mot de passe Wi-Fi trop court (< 8 car.)");
@@ -1071,15 +1142,12 @@ fn dispatch_sim_http(
             };
             let color = ContactColor::from_id(&req.color).unwrap_or(ContactColor::Ciel);
             if let Ok(mut guard) = lock_inner(inner) {
-                let settings = guard.controller.store().get_settings().unwrap_or_default();
-                guard
+                let _ = guard
                     .controller
-                    .leds_mut()
-                    .show(LedPattern::CardSelected { color }, settings.active_led_pct);
+                    .handle(BoxEvent::AdminPreviewColor { color });
                 guard.push_log(format!(
-                    "Aperçu anneau LED en direct : {} ({}%)",
-                    color.id(),
-                    settings.active_led_pct
+                    "Aperçu anneau LED 4 s avec fondu progressif : {}",
+                    color.id()
                 ));
             }
             (200, r#"{"ok":true}"#.into())
@@ -1261,21 +1329,49 @@ fn dispatch_sim_http(
     }
 }
 
-fn handle_ble_hello_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_hello: &[u8]) -> Result<(), FfiError> {
-    let mut guard = lock_inner(inner)?;
+fn handle_ble_hello_internal(
+    inner: &Arc<Mutex<SimBoxInner>>,
+    raw_hello: &[u8],
+) -> Result<Vec<u8>, CoucouError> {
+    let mut guard = inner
+        .lock()
+        .map_err(|_| CoucouError::Storage("simulator mutex poisoned".into()))?;
     if !guard.controller.ble().is_advertising() {
-        return Err(FfiError::Unauthorized {
-            message: "BLE désactivé sur la boîte".into(),
-        });
+        return Err(CoucouError::Unauthorized(
+            "BLE désactivé sur la boîte — maintenez Rouge + Vert 5 s.".into(),
+        ));
     }
-    let session = guard.ble_gate.accept_hello(raw_hello, now_unix_secs())?;
+    let box_name = guard
+        .controller
+        .store()
+        .get_settings()
+        .map(|s| s.box_name)
+        .unwrap_or_else(|_| "Ma boîte Coucou".into());
+    let has_existing_admin = guard.controller.store().has_any_admin().unwrap_or(false);
+    let now = now_unix_secs();
+    let (reply_bytes, session, sas) =
+        guard
+            .ble_gate
+            .accept_hello(raw_hello, &box_name, has_existing_admin, now)?;
     guard.ble_session = Some(session);
-    guard.push_log("Poignée de main BLE chiffrée réussie (QR authentifié)");
-    Ok(())
+    guard.ble_confirm_state = SimBleConfirmState::Pending {
+        expires_at_utc: now + BLE_CONFIRM_TIMEOUT_SECS,
+    };
+    let _ = guard.controller.handle(BoxEvent::BlePairingRequested {
+        left: sas.left,
+        right: sas.right,
+    });
+    guard.push_log(format!(
+        "BLE: Couleurs de vérification {} — appuyez sur Vert pour confirmer !",
+        sas.french_label()
+    ));
+    Ok(reply_bytes)
 }
 
 fn handle_ble_cmd_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_frame: &[u8]) -> Result<Vec<u8>, FfiError> {
     let mut guard = lock_inner(inner)?;
+    let now = now_unix_secs();
+    let is_accepted = matches!(guard.ble_confirm_state, SimBleConfirmState::Accepted);
     let cmd: BleCommand = {
         let sess = guard
             .ble_session
@@ -1283,10 +1379,50 @@ fn handle_ble_cmd_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_frame: &[u8]) ->
             .ok_or_else(|| FfiError::Unauthorized {
                 message: "no active BLE session".into(),
             })?;
-        sess.decrypt_payload(raw_frame)?
+        if is_accepted {
+            sess.mark_confirmed();
+        }
+        let c = sess.decrypt_payload(raw_frame)?;
+        if let Err(unauth) = sess.ensure_confirmed_for(&c) {
+            return Ok(sess.encrypt_payload(&BleResponse::Error(unauth.to_string()))?);
+        }
+        c
     };
 
+    let mut drop_session = false;
     let response = match cmd {
+        BleCommand::CheckConfirmation => match guard.ble_confirm_state.clone() {
+            SimBleConfirmState::Accepted => {
+                if let Some(sess) = guard.ble_session.as_mut() {
+                    sess.mark_confirmed();
+                }
+                BleResponse::ConfirmationAccepted
+            }
+            SimBleConfirmState::Pending { expires_at_utc } => {
+                if now > expires_at_utc {
+                    guard.ble_gate.record_failure(now);
+                    guard.ble_confirm_state = SimBleConfirmState::Rejected {
+                        reason: "Temps écoulé (30 s).".into(),
+                    };
+                    drop_session = true;
+                    BleResponse::ConfirmationRejected {
+                        reason: "Temps écoulé (30 s).".into(),
+                    }
+                } else {
+                    BleResponse::ConfirmationPending
+                }
+            }
+            SimBleConfirmState::Rejected { reason } => {
+                drop_session = true;
+                BleResponse::ConfirmationRejected { reason }
+            }
+            SimBleConfirmState::None => {
+                drop_session = true;
+                BleResponse::ConfirmationRejected {
+                    reason: "Session expirée.".into(),
+                }
+            }
+        },
         BleCommand::ScanWifi => {
             guard.push_log("BLE: Scan Wi-Fi 2,4 GHz demandé");
             BleResponse::WifiList {
@@ -1326,54 +1462,58 @@ fn handle_ble_cmd_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_frame: &[u8]) ->
             admin_card,
             box_name,
         } => {
-            let now = now_unix_secs();
-            let mut settings = guard.controller.store().get_settings()?;
-            if !box_name.trim().is_empty() {
-                settings.box_name = box_name;
-                guard.controller.store().save_settings(&settings)?;
-            }
-            guard.controller.store().upsert_peer(
-                &admin_card,
-                PeerRole::Admin,
-                ContactColor::Coquelicot,
-                now,
-            )?;
-            let box_card = guard
-                .identity
-                .signed_card(settings.box_name, DeviceKind::Box);
-            guard.push_log(format!(
-                "BLE: Parent Admin « {} » enregistré !",
-                admin_card.display_name
-            ));
-            BleResponse::AdminEnrolled {
-                box_card,
-                box_iroh_addr_json: String::new(),
+            if guard.controller.store().has_any_admin().unwrap_or(false) {
+                BleResponse::Error(
+                    "Cette boîte appartient déjà à un parent. Seul le Wi-Fi peut être modifié."
+                        .into(),
+                )
+            } else {
+                let mut settings = guard.controller.store().get_settings()?;
+                if !box_name.trim().is_empty() {
+                    settings.box_name = box_name;
+                    guard.controller.store().save_settings(&settings)?;
+                }
+                guard.controller.store().upsert_peer(
+                    &admin_card,
+                    PeerRole::Admin,
+                    ContactColor::Coquelicot,
+                    now,
+                )?;
+                let box_card = guard
+                    .identity
+                    .signed_card(settings.box_name, DeviceKind::Box);
+                guard.push_log(format!(
+                    "BLE: Parent Admin « {} » enregistré !",
+                    admin_card.display_name
+                ));
+                BleResponse::AdminEnrolled {
+                    box_card,
+                    box_iroh_addr_json: String::new(),
+                }
             }
         }
         BleCommand::FinishSetup => {
             guard.controller.finish_ble_onboarding();
             guard.push_log("BLE: Configuration terminée — Bluetooth coupé");
-            let encoded = {
-                let sess = guard
-                    .ble_session
-                    .as_mut()
-                    .ok_or_else(|| FfiError::Unauthorized {
-                        message: "ble session closed".into(),
-                    })?;
-                sess.encrypt_payload(&BleResponse::SetupFinished)?
-            };
-            guard.ble_session = None;
-            return Ok(encoded);
+            drop_session = true;
+            BleResponse::SetupFinished
         }
     };
 
-    let sess = guard
-        .ble_session
-        .as_mut()
-        .ok_or_else(|| FfiError::Unauthorized {
-            message: "ble session closed".into(),
-        })?;
-    Ok(sess.encrypt_payload(&response)?)
+    let encoded = {
+        let sess = guard
+            .ble_session
+            .as_mut()
+            .ok_or_else(|| FfiError::Unauthorized {
+                message: "ble session closed".into(),
+            })?;
+        sess.encrypt_payload(&response)?
+    };
+    if drop_session {
+        guard.ble_session = None;
+        guard.ble_confirm_state = SimBleConfirmState::None;
+    }
+    Ok(encoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,18 +1688,16 @@ impl CoucouCompanionClient {
         Ok(decode_audio_pcm_v1(&raw).unwrap_or_default())
     }
 
-    /// Runs the full encrypted BLE onboarding flow over the simulator localhost TCP loopback:
-    /// QR validation → HMAC+X25519 handshake → Wi-Fi 2.4 GHz config → Admin enrollment.
+    /// Runs the full zero-QR encrypted BLE onboarding flow over the simulator localhost TCP loopback
+    /// (assuming the physical Green button confirms the 2-color SAS on the simulator).
     pub fn onboard_box_via_loopback(
         &self,
         loopback_port: u16,
-        setup_qr_uri: String,
         wifi_ssid: String,
         wifi_passphrase: String,
         box_name: String,
     ) -> Result<FfiPeerSummary, FfiError> {
-        let qr = BoxSetupQr::from_uri(&setup_qr_uri)?;
-        let (hello, mut session) = initiate_ble_handshake(&qr)?;
+        let (handshake, hello) = BleClientHandshake::start()?;
         let admin_card = self.node.identity_card();
 
         let box_card = self.rt.block_on(async move {
@@ -1569,26 +1707,56 @@ impl CoucouCompanionClient {
                     message: format!("ble loopback connect failed: {e}"),
                 })?;
 
-            // 1. Send authenticated BleClientHello
+            // 1. Send ephemeral X25519 BleClientHello & verify Ed25519 ServerHello
             write_ble_packet(&mut stream, &hello).await?;
             let hello_reply = read_ble_packet(&mut stream).await?;
-            if hello_reply.first().copied() != Some(0x00) {
-                let msg = String::from_utf8_lossy(hello_reply.get(1..).unwrap_or_default()).to_string();
-                return Err(FfiError::Unauthorized { message: msg });
+            let hs_res = handshake.finish(&hello_reply)?;
+            let mut session = hs_res.session;
+
+            // 2. Poll CheckConfirmation until physical Green button is pressed on box (up to 10 s in tests)
+            let mut confirmed = false;
+            for _ in 0..50 {
+                let poll_req = session.encrypt_payload(&BleCommand::CheckConfirmation)?;
+                write_ble_packet(&mut stream, &poll_req).await?;
+                let poll_resp: BleResponse =
+                    session.decrypt_payload(&read_ble_packet(&mut stream).await?)?;
+                match poll_resp {
+                    BleResponse::ConfirmationAccepted => {
+                        confirmed = true;
+                        break;
+                    }
+                    BleResponse::ConfirmationPending => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    BleResponse::ConfirmationRejected { reason } => {
+                        return Err(FfiError::Unauthorized { message: reason });
+                    }
+                    other => {
+                        return Err(FfiError::Protocol {
+                            message: format!("unexpected confirm response: {other:?}"),
+                        });
+                    }
+                }
+            }
+            if !confirmed {
+                return Err(FfiError::Unauthorized {
+                    message: "Bouton Vert non confirmé à temps.".into(),
+                });
             }
 
-            // 2. Configure Wi-Fi 2.4 GHz
+            // 3. Configure Wi-Fi 2.4 GHz
             let wifi_req = session.encrypt_payload(&BleCommand::ConfigureWifi {
                 ssid: wifi_ssid,
                 passphrase: wifi_passphrase,
             })?;
             write_ble_packet(&mut stream, &wifi_req).await?;
-            let wifi_resp: BleResponse = session.decrypt_payload(&read_ble_packet(&mut stream).await?)?;
+            let wifi_resp: BleResponse =
+                session.decrypt_payload(&read_ble_packet(&mut stream).await?)?;
             if let BleResponse::WifiError { reason } = wifi_resp {
                 return Err(FfiError::Protocol { message: reason });
             }
 
-            // 3. Enroll first Parent Admin
+            // 4. Enroll first Parent Admin
             let enroll_req = session.encrypt_payload(&BleCommand::EnrollAdmin {
                 admin_card,
                 box_name,
@@ -1598,7 +1766,6 @@ impl CoucouCompanionClient {
                 session.decrypt_payload(&read_ble_packet(&mut stream).await?)?;
             match enroll_resp {
                 BleResponse::AdminEnrolled { box_card, .. } => {
-                    // 4. Finish setup so the box disables BLE immediately
                     let fin_req = session.encrypt_payload(&BleCommand::FinishSetup)?;
                     let _ = write_ble_packet(&mut stream, &fin_req).await;
                     let _ = read_ble_packet(&mut stream).await;
@@ -1866,57 +2033,108 @@ pub struct FfiWifiScanResult {
 
 #[derive(uniffi::Object)]
 pub struct CoucouBleClientSession {
-    ble_name: String,
     hello_bytes: Vec<u8>,
-    session: Mutex<BleSession>,
+    handshake: Mutex<Option<BleClientHandshake>>,
+    session: Mutex<Option<BleSession>>,
 }
 
 #[uniffi::export]
 impl CoucouBleClientSession {
-    /// Parses a physical `coucou://setup/v1?...` underside QR and prepares the HMAC+X25519 ClientHello.
+    /// Creates a fresh zero-QR ephemeral X25519 BLE client handshake.
     #[uniffi::constructor]
-    pub fn new(setup_qr_uri: String) -> Result<Arc<Self>, FfiError> {
-        let qr = BoxSetupQr::from_uri(setup_qr_uri.trim())?;
-        let (hello_bytes, session) = initiate_ble_handshake(&qr)?;
+    pub fn new() -> Result<Arc<Self>, FfiError> {
+        let (handshake, hello_bytes) = BleClientHandshake::start()?;
         Ok(Arc::new(Self {
-            ble_name: qr.ble_name,
             hello_bytes,
-            session: Mutex::new(session),
+            handshake: Mutex::new(Some(handshake)),
+            session: Mutex::new(None),
         }))
-    }
-
-    pub fn ble_name(&self) -> String {
-        self.ble_name.clone()
     }
 
     pub fn client_hello_bytes(&self) -> Vec<u8> {
         self.hello_bytes.clone()
     }
 
-    pub fn verify_hello_reply(&self, reply: Vec<u8>) -> Result<(), FfiError> {
-        if reply.first().copied() == Some(0x00) {
-            return Ok(());
+    /// Verifies the box's Ed25519-signed ServerHello, establishes the encrypted XChaCha20-Poly1305
+    /// BLE session, and returns the 2-color visual SAS duo to verify against the LED ring.
+    pub fn process_server_hello(
+        &self,
+        reply: Vec<u8>,
+    ) -> Result<FfiBleHandshakeChallenge, FfiError> {
+        let hs = self
+            .handshake
+            .lock()
+            .map_err(|_| FfiError::Internal {
+                message: "ble handshake mutex poisoned".into(),
+            })?
+            .take()
+            .ok_or_else(|| FfiError::Protocol {
+                message: "BLE handshake already completed".into(),
+            })?;
+        let res = hs.finish(&reply)?;
+        {
+            let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
+                message: "ble session mutex poisoned".into(),
+            })?;
+            *guard = Some(res.session);
         }
-        let msg = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).to_string();
-        Err(FfiError::Unauthorized {
-            message: if msg.is_empty() {
-                "QR code refusé par la boîte Coucou.".into()
-            } else {
-                msg
-            },
+        Ok(FfiBleHandshakeChallenge {
+            left_color: res.sas.left.into(),
+            right_color: res.sas.right.into(),
+            colors_label: res.sas.french_label(),
+            box_node_id_hex: hex::encode(res.box_node_id),
+            box_name: res.box_name,
+            has_existing_admin: res.has_existing_admin,
         })
     }
 
-    pub fn encrypt_scan_wifi(&self) -> Result<Vec<u8>, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+    pub fn encrypt_check_confirmation(&self) -> Result<Vec<u8>, FfiError> {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
+        })?;
+        Ok(sess.encrypt_payload(&BleCommand::CheckConfirmation)?)
+    }
+
+    pub fn decrypt_check_confirmation(&self, reply: Vec<u8>) -> Result<FfiBleConfirmStatus, FfiError> {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
+        })?;
+        let resp: BleResponse = sess.decrypt_payload(&reply)?;
+        match resp {
+            BleResponse::ConfirmationPending => Ok(FfiBleConfirmStatus::Pending),
+            BleResponse::ConfirmationAccepted => Ok(FfiBleConfirmStatus::Accepted),
+            BleResponse::ConfirmationRejected { reason } => {
+                Ok(FfiBleConfirmStatus::Rejected { reason })
+            }
+            BleResponse::Error(reason) => Ok(FfiBleConfirmStatus::Rejected { reason }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected confirm status: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn encrypt_scan_wifi(&self) -> Result<Vec<u8>, FfiError> {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         Ok(sess.encrypt_payload(&BleCommand::ScanWifi)?)
     }
 
     pub fn decrypt_wifi_scan(&self, reply: Vec<u8>) -> Result<FfiWifiScanResult, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         let resp: BleResponse = sess.decrypt_payload(&reply)?;
         match resp {
@@ -1948,15 +2166,21 @@ impl CoucouBleClientSession {
         ssid: String,
         passphrase: String,
     ) -> Result<Vec<u8>, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         Ok(sess.encrypt_payload(&BleCommand::ConfigureWifi { ssid, passphrase })?)
     }
 
     pub fn decrypt_wifi_configured(&self, reply: Vec<u8>) -> Result<String, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         let resp: BleResponse = sess.decrypt_payload(&reply)?;
         match resp {
@@ -1974,8 +2198,11 @@ impl CoucouBleClientSession {
         client: Arc<CoucouCompanionClient>,
         box_name: String,
     ) -> Result<Vec<u8>, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         let admin_card = client.node.identity_card();
         Ok(sess.encrypt_payload(&BleCommand::EnrollAdmin {
@@ -1989,8 +2216,11 @@ impl CoucouBleClientSession {
         client: Arc<CoucouCompanionClient>,
         reply: Vec<u8>,
     ) -> Result<FfiBleEnrolledBox, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         let resp: BleResponse = sess.decrypt_payload(&reply)?;
         match resp {
@@ -2023,8 +2253,11 @@ impl CoucouBleClientSession {
     }
 
     pub fn encrypt_finish_setup(&self) -> Result<Vec<u8>, FfiError> {
-        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+        let mut guard = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
+        })?;
+        let sess = guard.as_mut().ok_or_else(|| FfiError::Unauthorized {
+            message: "BLE handshake not finished".into(),
         })?;
         Ok(sess.encrypt_payload(&BleCommand::FinishSetup)?)
     }
@@ -2097,26 +2330,34 @@ fn state_label(state: &BoxState) -> String {
     match state {
         BoxState::Idle => "En veille".into(),
         BoxState::BleOnboarding { .. } => "Mode réglage BLE".into(),
+        BoxState::BleAwaitingConfirm { .. } => "Confirmer couleurs (Vert)".into(),
         BoxState::CardSelected { .. } => "Carte sélectionnée".into(),
         BoxState::UnknownCard { .. } => "Carte NFC non associée".into(),
         BoxState::Recording { .. } => "Enregistrement…".into(),
         BoxState::QuickReplyWindow { .. } => "Réponse rapide (15 s)".into(),
         BoxState::NfcPairingMode { .. } => "Appairage carte NFC…".into(),
+        BoxState::FactoryResetConfirm { .. } => "Reset usine (R-V-V-R)".into(),
     }
 }
 
-fn led_pattern_meta(p: LedPattern) -> (String, Option<ContactColor>) {
+fn led_pattern_meta(p: LedPattern) -> (String, Option<ContactColor>, Option<SasColor>, Option<SasColor>) {
     match p {
-        LedPattern::Off => ("off".into(), None),
-        LedPattern::IdleOnline => ("idle_online".into(), None),
-        LedPattern::IdleOfflineAmber => ("idle_offline".into(), None),
-        LedPattern::UnreadPulse { color } => ("unread_pulse".into(), Some(color)),
-        LedPattern::CardSelected { color } => ("card_selected".into(), Some(color)),
-        LedPattern::RecordingRed => ("recording_red".into(), None),
-        LedPattern::SentConfirm => ("sent_confirm".into(), None),
-        LedPattern::PlayingGreen { color } => ("playing_green".into(), Some(color)),
-        LedPattern::BleOnboardingBlue => ("ble_blue".into(), None),
-        LedPattern::NfcPairingPulse { color } => ("nfc_pairing".into(), Some(color)),
+        LedPattern::Off => ("off".into(), None, None, None),
+        LedPattern::IdleOnline => ("idle_online".into(), None, None, None),
+        LedPattern::IdleOfflineAmber => ("idle_offline".into(), None, None, None),
+        LedPattern::UnreadPulse { color } => ("unread_pulse".into(), Some(color), None, None),
+        LedPattern::CardSelected { color } => ("card_selected".into(), Some(color), None, None),
+        LedPattern::ColorPreview { color, .. } => ("color_preview".into(), Some(color), None, None),
+        LedPattern::RecordingRed => ("recording_red".into(), None, None, None),
+        LedPattern::SentConfirm => ("sent_confirm".into(), None, None, None),
+        LedPattern::PlayingGreen { color } => ("playing_green".into(), Some(color), None, None),
+        LedPattern::BleOnboardingBlue => ("ble_blue".into(), None, None, None),
+        LedPattern::BleConfirmDuo { left, right } => {
+            ("ble_confirm_duo".into(), None, Some(left), Some(right))
+        }
+        LedPattern::NfcPairingPulse { color } => ("nfc_pairing".into(), Some(color), None, None),
+        LedPattern::FactoryResetHold { .. } => ("factory_reset_hold".into(), None, None, None),
+        LedPattern::FactoryResetConfirm { .. } => ("factory_reset_confirm".into(), None, None, None),
     }
 }
 
@@ -2148,8 +2389,10 @@ mod tests {
             true,
         )?;
         let port = box_sim.start_ble_loopback_server(0)?;
-        let snap0 = box_sim.snapshot()?;
-        assert!(snap0.ble_advertising);
+        // Fresh box boots with BLE strictly OFF until Red + Green held 5 s!
+        assert!(!box_sim.snapshot()?.ble_advertising);
+        box_sim.trigger_ble_setup()?;
+        assert!(box_sim.snapshot()?.ble_advertising);
 
         let phone = CoucouCompanionClient::new(
             dir_phone.path().to_string_lossy().into_owned(),
@@ -2157,14 +2400,30 @@ mod tests {
             true,
         )?;
 
-        // 1. Real encrypted BLE loopback onboarding using QR from box
+        // Spawn helper thread to physically press Green once the 2-color SAS arrives on the box!
+        let box_for_green = Arc::clone(&box_sim);
+        let confirmer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if box_for_green
+                    .snapshot()
+                    .map(|s| s.is_awaiting_ble_confirm)
+                    .unwrap_or(false)
+                {
+                    let _ = box_for_green.press_green();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+
+        // 1. Real zero-QR encrypted BLE loopback onboarding (X25519 + 2-color SAS + Green press)
         let enrolled_box = phone.onboard_box_via_loopback(
             port,
-            snap0.setup_qr_uri.clone(),
             "Maison-Famille-2.4G".into(),
             "supersecretwifi".into(),
             "Boîte de Léo".into(),
         )?;
+        let _ = confirmer.join();
         assert_eq!(enrolled_box.display_name, "Boîte de Léo");
 
         // 2. Phone sends real normalized voice PCM over iroh to Box

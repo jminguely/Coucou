@@ -74,7 +74,7 @@ struct OnboardingWelcomeView: View {
                                     Text("Installer une nouvelle boîte")
                                         .font(.headline)
                                         .fontDesign(.rounded)
-                                    Text("Brancher, scanner le QR et connecter au Wi-Fi")
+                                    Text("Brancher, maintenir 5 s et confirmer les 2 couleurs")
                                         .font(.footnote)
                                         .opacity(0.92)
                                 }

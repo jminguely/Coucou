@@ -26,9 +26,11 @@ public enum SimBoxBridgeClient {
 
     public struct StatusResponse: Decodable, Sendable {
         public let box_name: String
+        public let ble_name: String?
         public let box_node_id_hex: String
         public let wifi_online: Bool
         public let wifi_ssid: String?
+        public let ble_advertising: Bool?
         public let is_nfc_pairing: Bool
         public let peers: [StatusPeer]
     }
@@ -62,35 +64,14 @@ public enum SimBoxBridgeClient {
         }
     }
 
-    public static func parseSetupQr(_ raw: String) -> ParsedSetupQr? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let comps = URLComponents(string: trimmed),
-              comps.scheme == "coucou",
-              comps.host == "setup",
-              let items = comps.queryItems else {
-            return nil
-        }
-        let dict = Dictionary(uniqueKeysWithValues: items.compactMap { item in
-            item.value.map { (item.name, $0) }
-        })
-        guard let ble = dict["ble"],
-              let secret = dict["secret"] else {
-            return nil
-        }
-        let port = dict["sim_port"].flatMap(Int.init) ?? 19420
-        return ParsedSetupQr(bleName: ble, secretB64: secret, simPort: port)
-    }
-
     public static func enroll(
         port: Int,
-        qrSecretB64: String,
         adminName: String,
         wifiSsid: String,
         wifiPass: String,
         boxName: String
     ) async throws -> EnrollResponse {
         let body: [String: String] = [
-            "qr_secret_b64": qrSecretB64,
             "admin_name": adminName,
             "wifi_ssid": wifiSsid,
             "wifi_pass": wifiPass,

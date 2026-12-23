@@ -1,18 +1,22 @@
 //! Forgiving child-facing state machine for Coucou Box.
 //!
-//! Locked UX rules from `PRODUCT.md` & `ARCHITECTURE.md`:
+//! Locked UX & Security rules:
 //! - NFC card active while present + 20 s grace period after removal.
 //! - Card removal/bump during **Parler** never interrupts recording.
 //! - 15 s quick-reply window after **Écouter**.
 //! - 0.8 s minimum hold (ignores accidental taps), 60 s max recording duration.
 //! - Hardware anti-feedback invariant: `set_amp_shutdown(true)` strictly precedes `start_recording()`.
-//! - Physical BLE maintenance trigger: hold Red + Green together for 5 s (180 s timeout).
+//! - BLE is ALWAYS OFF by default (even on first boot). Hold Red + Green 5 s -> 180 s BLE window.
+//! - Zero-QR BLE authentication: 2-color SAS on the 12-LED ring + physical Green button confirm (30 s).
+//! - Child-proof physical factory reset: hold Red + Green 15 s, release, then `Red -> Green -> Green -> Red`.
+//! - Live parent color preview lasts 4.0 s (2.5 s solid + 1.5 s smooth cosine fade-out).
 
 use coucou_core::{
     audio::{
         MAX_VOICE_DURATION_MS, MIN_VOICE_DURATION_MS, decode_audio_pcm_v1, encode_audio_pcm_v1,
         extract_waveform_peaks, normalize_pcm_i16,
     },
+    ble::SasColor,
     crypto::{DeviceIdentity, VoiceEnvelope, VoicePayload},
     protocol::{BoxSettings, ContactColor},
     storage::CoucouStore,
@@ -25,7 +29,16 @@ pub const NFC_GRACE_MS: u64 = 20_000;
 pub const QUICK_REPLY_MS: u64 = 15_000;
 pub const BLE_COMBO_HOLD_MS: u64 = 5_000;
 pub const BLE_TIMEOUT_MS: u64 = 180_000;
+pub const BLE_CONFIRM_TIMEOUT_MS: u64 = 30_000;
 pub const NFC_PAIRING_TIMEOUT_MS: u64 = 30_000;
+pub const COLOR_PREVIEW_SOLID_MS: u64 = 2_500;
+pub const COLOR_PREVIEW_TOTAL_MS: u64 = 4_000;
+pub const FACTORY_RESET_GAUGE_START_MS: u64 = 6_000;
+pub const FACTORY_RESET_HOLD_MS: u64 = 15_000;
+pub const FACTORY_RESET_CONFIRM_TIMEOUT_MS: u64 = 15_000;
+
+/// Exact 4-press sequence after the 15 s Red+Green hold (`true` = Red, `false` = Green).
+const FACTORY_RESET_SEQUENCE_IS_RED: [bool; 4] = [true, false, false, true];
 
 /// Events delivered to the Coucou box state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +53,8 @@ pub enum BoxEvent {
     IncomingVoiceArrived { sender_id: [u8; 32], color: ContactColor },
     AdminStartNfcPairing { peer_node_id: [u8; 32], color: ContactColor },
     AdminCancelNfcPairing,
+    AdminPreviewColor { color: ContactColor },
+    BlePairingRequested { left: SasColor, right: SasColor },
     WifiStatusChanged { online: bool },
 }
 
@@ -47,7 +62,15 @@ pub enum BoxEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxState {
     Idle,
-    BleOnboarding { started_at_ms: u64 },
+    BleOnboarding {
+        started_at_ms: u64,
+    },
+    BleAwaitingConfirm {
+        started_at_ms: u64,
+        ble_started_at_ms: u64,
+        left: SasColor,
+        right: SasColor,
+    },
     CardSelected {
         peer_node_id: [u8; 32],
         color: ContactColor,
@@ -72,14 +95,22 @@ pub enum BoxState {
         color: ContactColor,
         started_at_ms: u64,
     },
+    FactoryResetConfirm {
+        started_at_ms: u64,
+        step: u8,
+        awaiting_release: bool,
+    },
 }
 
-/// Side effect produced by the state machine for the network layer to dispatch.
+/// Side effect produced by the state machine for the network/daemon layer to dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxAction {
     OutboxEnqueued { msg_id: Uuid, recipient_id: [u8; 32] },
     MessagePlayed { msg_id: Uuid, sender_id: [u8; 32] },
     NfcCardPaired { card_uid: String, peer_node_id: [u8; 32] },
+    BlePairingConfirmed,
+    BlePairingRejected,
+    FactoryResetTriggered,
 }
 
 pub struct CoucouBoxController<L, A, B, C> {
@@ -94,27 +125,21 @@ pub struct CoucouBoxController<L, A, B, C> {
     red_down: bool,
     green_down: bool,
     combo_started_at_ms: Option<u64>,
+    ble_triggered_in_combo: bool,
+    color_preview: Option<(ContactColor, u64)>,
 }
 
 impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, A, B, C> {
+    /// Boots the box cleanly into `BoxState::Idle` with BLE strictly OFF (even before first setup).
+    /// Parent holds Red + Green for 5 s to open a 3-minute BLE pairing window.
     pub fn new(
         identity: DeviceIdentity,
         store: CoucouStore,
-        mut leds: L,
+        leds: L,
         audio: A,
-        mut ble: B,
+        ble: B,
         clock: C,
     ) -> coucou_core::Result<Self> {
-        let has_admin = store.has_any_admin()?;
-        let now = clock.now_ms();
-        let state = if has_admin {
-            BoxState::Idle
-        } else {
-            ble.start_advertising(BLE_TIMEOUT_MS / 1000);
-            leds.show(LedPattern::BleOnboardingBlue, 35);
-            BoxState::BleOnboarding { started_at_ms: now }
-        };
-
         let mut ctrl = Self {
             identity,
             store,
@@ -122,11 +147,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             audio,
             ble,
             clock,
-            state,
+            state: BoxState::Idle,
             wifi_online: true,
             red_down: false,
             green_down: false,
             combo_started_at_ms: None,
+            ble_triggered_in_combo: false,
+            color_preview: None,
         };
         ctrl.refresh_idle_leds();
         Ok(ctrl)
@@ -152,10 +179,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         &mut self.audio
     }
 
-    /// Exits BLE onboarding cleanly once an Admin has been enrolled.
+    /// Exits BLE onboarding cleanly once setup/Wi-Fi configuration has finished.
     pub fn finish_ble_onboarding(&mut self) {
         self.ble.stop_advertising();
-        if matches!(self.state, BoxState::BleOnboarding { .. }) {
+        if matches!(
+            self.state,
+            BoxState::BleOnboarding { .. } | BoxState::BleAwaitingConfirm { .. }
+        ) {
             self.state = BoxState::Idle;
             self.refresh_idle_leds();
         }
@@ -200,7 +230,37 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 }
             }
 
+            BoxEvent::AdminPreviewColor { color } => {
+                if matches!(self.state, BoxState::Idle | BoxState::CardSelected { .. }) {
+                    self.color_preview = Some((color, now));
+                    self.leds.show(
+                        LedPattern::ColorPreview {
+                            color,
+                            fade_pct: 100,
+                        },
+                        brightness,
+                    );
+                }
+            }
+
+            BoxEvent::BlePairingRequested { left, right } => {
+                if let BoxState::BleOnboarding { started_at_ms } = self.state {
+                    self.color_preview = None;
+                    self.state = BoxState::BleAwaitingConfirm {
+                        started_at_ms: now,
+                        ble_started_at_ms: started_at_ms,
+                        left,
+                        right,
+                    };
+                    self.leds
+                        .show(LedPattern::BleConfirmDuo { left, right }, brightness);
+                    self.audio
+                        .play_prompt(SystemPrompt::ChimeIncoming, settings.max_volume_pct);
+                }
+            }
+
             BoxEvent::AdminStartNfcPairing { peer_node_id, color } => {
+                self.color_preview = None;
                 self.state = BoxState::NfcPairingMode {
                     peer_node_id,
                     color,
@@ -219,6 +279,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::NfcCardPresent { uid } => {
+                self.color_preview = None;
+
                 // NFC pairing mode captures the card UID and binds it 1-to-1.
                 if let BoxState::NfcPairingMode {
                     peer_node_id,
@@ -242,8 +304,14 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     return Ok(actions);
                 }
 
-                // Never interrupt an ongoing voice recording if card is bumped/re-detected!
-                if matches!(self.state, BoxState::Recording { .. } | BoxState::BleOnboarding { .. }) {
+                // Never interrupt recording, BLE pairing, or factory reset confirmation!
+                if matches!(
+                    self.state,
+                    BoxState::Recording { .. }
+                        | BoxState::BleOnboarding { .. }
+                        | BoxState::BleAwaitingConfirm { .. }
+                        | BoxState::FactoryResetConfirm { .. }
+                ) {
                     return Ok(actions);
                 }
 
@@ -272,8 +340,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         }
                     }
                 } else {
-                    // Unassigned / blank NFC card: gentle amber glow + "unknown card" chime once,
-                    // blocking accidental playback/recording for another contact until lifted.
+                    // Unassigned / blank NFC card: gentle amber glow + prompt once.
                     let already_unknown = matches!(
                         &self.state,
                         BoxState::UnknownCard { uid: prev } if prev == &uid
@@ -307,9 +374,37 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::RedPressed => {
+                self.color_preview = None;
                 self.red_down = true;
+
+                // Factory-reset confirmation sequence (`R -> G -> G -> R`).
+                if let BoxState::FactoryResetConfirm {
+                    step,
+                    awaiting_release,
+                    ..
+                } = self.state
+                {
+                    if !awaiting_release {
+                        self.handle_factory_reset_press(true, step, &settings, brightness, &mut actions);
+                    }
+                    return Ok(actions);
+                }
+
                 self.update_combo_timer(now);
                 if self.green_down {
+                    return Ok(actions);
+                }
+
+                // Red button explicitly rejects a pending BLE pairing challenge!
+                if let BoxState::BleAwaitingConfirm {
+                    ble_started_at_ms, ..
+                } = self.state
+                {
+                    self.state = BoxState::BleOnboarding {
+                        started_at_ms: ble_started_at_ms,
+                    };
+                    self.leds.show(LedPattern::BleOnboardingBlue, brightness);
+                    actions.push(BoxAction::BlePairingRejected);
                     return Ok(actions);
                 }
 
@@ -336,7 +431,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 
             BoxEvent::RedReleased => {
                 self.red_down = false;
-                self.combo_started_at_ms = None;
+                self.reset_combo_hold();
+                self.check_factory_reset_release();
 
                 if let BoxState::Recording {
                     target_peer_id,
@@ -358,9 +454,39 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::GreenPressed => {
+                self.color_preview = None;
                 self.green_down = true;
+
+                // Factory-reset confirmation sequence (`R -> G -> G -> R`).
+                if let BoxState::FactoryResetConfirm {
+                    step,
+                    awaiting_release,
+                    ..
+                } = self.state
+                {
+                    if !awaiting_release {
+                        self.handle_factory_reset_press(false, step, &settings, brightness, &mut actions);
+                    }
+                    return Ok(actions);
+                }
+
                 self.update_combo_timer(now);
                 if self.red_down {
+                    return Ok(actions);
+                }
+
+                // Green button physically confirms the 2-color BLE SAS!
+                if let BoxState::BleAwaitingConfirm {
+                    ble_started_at_ms, ..
+                } = self.state
+                {
+                    self.state = BoxState::BleOnboarding {
+                        started_at_ms: ble_started_at_ms,
+                    };
+                    self.leds.show(LedPattern::SentConfirm, brightness);
+                    self.audio
+                        .play_prompt(SystemPrompt::Connectee, settings.max_volume_pct);
+                    actions.push(BoxAction::BlePairingConfirmed);
                     return Ok(actions);
                 }
 
@@ -386,28 +512,97 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 
             BoxEvent::GreenReleased => {
                 self.green_down = false;
-                self.combo_started_at_ms = None;
+                self.reset_combo_hold();
+                self.check_factory_reset_release();
             }
 
             BoxEvent::Tick => {
-                // 1. Check 5-second Red + Green physical BLE onboarding trigger.
+                // 1. Check Red + Green combo hold:
+                //    - >= 5 s : open 3-min BLE onboarding window
+                //    - 6 s..15 s : fill red warning gauge (1..12 LEDs)
+                //    - >= 15 s : enter child-proof factory-reset sequence (R -> G -> G -> R)
                 if let Some(combo_start) = self.combo_started_at_ms
                     && self.red_down
                     && self.green_down
-                    && now.saturating_sub(combo_start) >= BLE_COMBO_HOLD_MS
-                    && !matches!(self.state, BoxState::BleOnboarding { .. })
                 {
-                    self.audio.stop_playback();
-                    self.ble.start_advertising(BLE_TIMEOUT_MS / 1000);
-                    self.leds.show(LedPattern::BleOnboardingBlue, brightness);
-                    self.audio
-                        .play_prompt(SystemPrompt::ModeReglageActive, settings.max_volume_pct);
-                    self.state = BoxState::BleOnboarding { started_at_ms: now };
-                    self.combo_started_at_ms = None;
-                    return Ok(actions);
+                    let held_ms = now.saturating_sub(combo_start);
+                    if held_ms >= FACTORY_RESET_HOLD_MS
+                        && !matches!(self.state, BoxState::FactoryResetConfirm { .. })
+                    {
+                        self.ble.stop_advertising();
+                        self.audio.stop_playback();
+                        self.color_preview = None;
+                        self.state = BoxState::FactoryResetConfirm {
+                            started_at_ms: now,
+                            step: 0,
+                            awaiting_release: true,
+                        };
+                        self.combo_started_at_ms = None;
+                        self.ble_triggered_in_combo = false;
+                        self.leds.show(
+                            LedPattern::FactoryResetConfirm { matched_steps: 0 },
+                            brightness,
+                        );
+                        self.audio
+                            .play_prompt(SystemPrompt::ModeReglageActive, settings.max_volume_pct);
+                        return Ok(actions);
+                    } else if held_ms >= FACTORY_RESET_GAUGE_START_MS {
+                        let span = FACTORY_RESET_HOLD_MS - FACTORY_RESET_GAUGE_START_MS;
+                        let prog = held_ms.saturating_sub(FACTORY_RESET_GAUGE_START_MS);
+                        let leds_lit = (((prog * 12) / span) as u8).clamp(1, 12);
+                        self.leds.show(
+                            LedPattern::FactoryResetHold {
+                                progress_leds: leds_lit,
+                            },
+                            brightness,
+                        );
+                        return Ok(actions);
+                    } else if held_ms >= BLE_COMBO_HOLD_MS && !self.ble_triggered_in_combo {
+                        self.ble_triggered_in_combo = true;
+                        self.color_preview = None;
+                        self.audio.stop_playback();
+                        self.ble.start_advertising(BLE_TIMEOUT_MS / 1000);
+                        self.leds.show(LedPattern::BleOnboardingBlue, brightness);
+                        self.audio
+                            .play_prompt(SystemPrompt::ModeReglageActive, settings.max_volume_pct);
+                        self.state = BoxState::BleOnboarding { started_at_ms: now };
+                        return Ok(actions);
+                    }
                 }
 
-                // 2. Enforce timers per active state.
+                // 2. Smooth 4-second live color preview (2.5 s solid + 1.5 s cosine fade-out)
+                if let Some((preview_color, started_at)) = self.color_preview {
+                    let elapsed = now.saturating_sub(started_at);
+                    if elapsed >= COLOR_PREVIEW_TOTAL_MS {
+                        self.color_preview = None;
+                        if matches!(self.state, BoxState::Idle) {
+                            self.refresh_idle_leds();
+                        } else if let BoxState::CardSelected { color, .. } = self.state {
+                            self.leds.show(LedPattern::CardSelected { color }, brightness);
+                        }
+                    } else {
+                        let fade_pct = if elapsed <= COLOR_PREVIEW_SOLID_MS {
+                            100
+                        } else {
+                            let fade_elapsed = elapsed - COLOR_PREVIEW_SOLID_MS;
+                            let fade_span = COLOR_PREVIEW_TOTAL_MS - COLOR_PREVIEW_SOLID_MS;
+                            let t = (fade_elapsed as f64) / (fade_span as f64);
+                            // Smooth cosine ease-out: 100 -> 0
+                            let curve = 0.5 * (1.0 + (t * std::f64::consts::PI).cos());
+                            (curve * 100.0).round().clamp(0.0, 100.0) as u8
+                        };
+                        self.leds.show(
+                            LedPattern::ColorPreview {
+                                color: preview_color,
+                                fade_pct,
+                            },
+                            brightness,
+                        );
+                        return Ok(actions);
+                    }
+                }
+
+                // 3. Enforce timers & drive smooth 10 Hz LED animations per active state.
                 match self.state {
                     BoxState::Recording {
                         target_peer_id,
@@ -443,20 +638,59 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         self.state = BoxState::Idle;
                         self.refresh_idle_leds();
                     }
-                    BoxState::BleOnboarding { started_at_ms }
-                        if now.saturating_sub(started_at_ms) >= BLE_TIMEOUT_MS
-                            && self.store.has_any_admin().unwrap_or(false) =>
-                    {
-                        self.ble.stop_advertising();
-                        self.state = BoxState::Idle;
-                        self.refresh_idle_leds();
+                    BoxState::BleAwaitingConfirm {
+                        started_at_ms,
+                        ble_started_at_ms,
+                        left,
+                        right,
+                    } => {
+                        if now.saturating_sub(started_at_ms) >= BLE_CONFIRM_TIMEOUT_MS {
+                            self.state = BoxState::BleOnboarding {
+                                started_at_ms: ble_started_at_ms,
+                            };
+                            self.leds.show(LedPattern::BleOnboardingBlue, brightness);
+                            actions.push(BoxAction::BlePairingRejected);
+                        } else {
+                            self.leds
+                                .show(LedPattern::BleConfirmDuo { left, right }, brightness);
+                        }
                     }
-                    BoxState::NfcPairingMode { started_at_ms, color, .. } => {
+                    BoxState::BleOnboarding { started_at_ms } => {
+                        if now.saturating_sub(started_at_ms) >= BLE_TIMEOUT_MS {
+                            self.ble.stop_advertising();
+                            self.state = BoxState::Idle;
+                            self.refresh_idle_leds();
+                        } else {
+                            self.leds.show(LedPattern::BleOnboardingBlue, brightness);
+                        }
+                    }
+                    BoxState::NfcPairingMode {
+                        started_at_ms,
+                        color,
+                        ..
+                    } => {
                         if now.saturating_sub(started_at_ms) >= NFC_PAIRING_TIMEOUT_MS {
                             self.state = BoxState::Idle;
                             self.refresh_idle_leds();
                         } else {
                             self.leds.show(LedPattern::NfcPairingPulse { color }, brightness);
+                        }
+                    }
+                    BoxState::FactoryResetConfirm {
+                        started_at_ms,
+                        step,
+                        ..
+                    } => {
+                        if now.saturating_sub(started_at_ms) >= FACTORY_RESET_CONFIRM_TIMEOUT_MS {
+                            self.state = BoxState::Idle;
+                            self.refresh_idle_leds();
+                        } else {
+                            self.leds.show(
+                                LedPattern::FactoryResetConfirm {
+                                    matched_steps: step,
+                                },
+                                brightness,
+                            );
                         }
                     }
                     BoxState::Idle => {
@@ -473,6 +707,67 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
     fn update_combo_timer(&mut self, now_ms: u64) {
         if self.red_down && self.green_down && self.combo_started_at_ms.is_none() {
             self.combo_started_at_ms = Some(now_ms);
+            self.ble_triggered_in_combo = false;
+        }
+    }
+
+    fn reset_combo_hold(&mut self) {
+        self.combo_started_at_ms = None;
+        self.ble_triggered_in_combo = false;
+    }
+
+    fn check_factory_reset_release(&mut self) {
+        if !self.red_down
+            && !self.green_down
+            && let BoxState::FactoryResetConfirm {
+                awaiting_release, ..
+            } = &mut self.state
+        {
+            *awaiting_release = false;
+        }
+    }
+
+    fn handle_factory_reset_press(
+        &mut self,
+        is_red: bool,
+        step: u8,
+        settings: &BoxSettings,
+        brightness: u8,
+        actions: &mut Vec<BoxAction>,
+    ) {
+        let idx = usize::from(step);
+        if idx < FACTORY_RESET_SEQUENCE_IS_RED.len() && FACTORY_RESET_SEQUENCE_IS_RED[idx] == is_red {
+            let next_step = step + 1;
+            if usize::from(next_step) == FACTORY_RESET_SEQUENCE_IS_RED.len() {
+                self.leds.show(
+                    LedPattern::FactoryResetConfirm { matched_steps: 4 },
+                    brightness,
+                );
+                self.audio
+                    .play_prompt(SystemPrompt::ChimeSent, settings.max_volume_pct);
+                self.state = BoxState::Idle;
+                actions.push(BoxAction::FactoryResetTriggered);
+            } else {
+                if let BoxState::FactoryResetConfirm {
+                    step: s,
+                    started_at_ms,
+                    ..
+                } = &mut self.state
+                {
+                    *s = next_step;
+                    *started_at_ms = self.clock.now_ms();
+                }
+                self.leds.show(
+                    LedPattern::FactoryResetConfirm {
+                        matched_steps: next_step,
+                    },
+                    brightness,
+                );
+            }
+        } else {
+            // Any wrong button immediately cancels factory reset with zero data touched!
+            self.state = BoxState::Idle;
+            self.refresh_idle_leds();
         }
     }
 
@@ -661,7 +956,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
     }
 
     fn refresh_idle_leds(&mut self) {
-        if !matches!(self.state, BoxState::Idle) {
+        if !matches!(self.state, BoxState::Idle) || self.color_preview.is_some() {
             return;
         }
         let settings = self.store.get_settings().unwrap_or_default();
@@ -690,10 +985,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coucou_core::{
-        crypto::DeviceKind,
-        protocol::PeerRole,
-    };
+    use coucou_core::{crypto::DeviceKind, protocol::PeerRole};
     use tempfile::TempDir;
 
     #[derive(Default)]
@@ -826,7 +1118,7 @@ mod tests {
             MockLeds::default(),
             MockAudio::default(),
             MockBle::default(),
-            MockClock::new(14 * 60), // 14:00 daytime
+            MockClock::new(14 * 60),
         )?;
         Ok((dir, ctrl, mamie.node_id()))
     }
@@ -836,19 +1128,16 @@ mod tests {
     -> coucou_core::Result<()> {
         let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
 
-        // Place Mamie card -> selected
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04AABBCC112233".into(),
         })?;
         assert!(matches!(ctrl.state(), BoxState::CardSelected { .. }));
 
-        // Accidental 300ms bump -> ignored
         ctrl.handle(BoxEvent::RedPressed)?;
         ctrl.clock_mut().advance_ms(300);
         let actions = ctrl.handle(BoxEvent::RedReleased)?;
         assert!(actions.is_empty());
 
-        // Real 2.5s voice recording, AND card is bumped/removed mid-sentence -> MUST still send!
         ctrl.handle(BoxEvent::RedPressed)?;
         ctrl.clock_mut().advance_ms(500);
         ctrl.handle(BoxEvent::NfcCardRemoved)?;
@@ -861,7 +1150,6 @@ mod tests {
             BoxAction::OutboxEnqueued { recipient_id, .. } if recipient_id == mamie_id
         ));
 
-        // Verify SEC-10 hardware anti-feedback invariant: AmpShutdown(true) strictly before StartRecording.
         let calls = &ctrl.audio().calls;
         let rec_idx = calls
             .iter()
@@ -876,7 +1164,6 @@ mod tests {
     fn nfc_grace_20s_and_quick_reply_15s_and_ble_5s_combo() -> coucou_core::Result<()> {
         let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
 
-        // 1. NFC grace period lasts 20 seconds after removal.
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04AABBCC112233".into(),
         })?;
@@ -888,7 +1175,6 @@ mod tests {
         ctrl.handle(BoxEvent::Tick)?;
         assert_eq!(*ctrl.state(), BoxState::Idle);
 
-        // 2. Receiving & playing a message opens 15s quick-reply window.
         let msg_id = Uuid::now_v7();
         ctrl.store_mut().store_inbox_message(
             msg_id,
@@ -906,7 +1192,6 @@ mod tests {
             BoxState::QuickReplyWindow { reply_peer_id, .. } if *reply_peer_id == mamie_id
         ));
 
-        // Holding Red inside the 15s quick-reply window records straight back to Mamie!
         ctrl.clock_mut().advance_ms(5_000);
         ctrl.handle(BoxEvent::RedPressed)?;
         assert!(matches!(
@@ -917,7 +1202,7 @@ mod tests {
         let reply_actions = ctrl.handle(BoxEvent::RedReleased)?;
         assert_eq!(reply_actions.len(), 1);
 
-        // 3. Holding Red + Green for 5s activates BLE onboarding.
+        // Holding Red + Green for 5 s activates BLE onboarding.
         ctrl.handle(BoxEvent::RedPressed)?;
         ctrl.handle(BoxEvent::GreenPressed)?;
         ctrl.clock_mut().advance_ms(5_100);
@@ -928,16 +1213,135 @@ mod tests {
     }
 
     #[test]
+    fn ble_off_on_first_boot_sas_confirm_and_factory_reset_sequence() -> coucou_core::Result<()> {
+        // Fresh unprovisioned box MUST boot with BLE strictly OFF!
+        let dir = TempDir::new()?;
+        let (store, box_id) = CoucouStore::open(dir.path(), "pi3b-fresh", None)?;
+        let mut ctrl = CoucouBoxController::new(
+            box_id,
+            store,
+            MockLeds::default(),
+            MockAudio::default(),
+            MockBle::default(),
+            MockClock::new(14 * 60),
+        )?;
+        assert_eq!(*ctrl.state(), BoxState::Idle);
+        assert!(!ctrl.ble().is_advertising());
+
+        // 1. Hold Red + Green 5 s -> BLE activates, then release.
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.handle(BoxEvent::GreenPressed)?;
+        ctrl.clock_mut().advance_ms(5_100);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert!(matches!(ctrl.state(), BoxState::BleOnboarding { .. }));
+        ctrl.handle(BoxEvent::RedReleased)?;
+        ctrl.handle(BoxEvent::GreenReleased)?;
+
+        // 2. Incoming BLE handshake -> BleAwaitingConfirm -> Green confirms, Red rejects!
+        ctrl.handle(BoxEvent::BlePairingRequested {
+            left: SasColor::Blue,
+            right: SasColor::Yellow,
+        })?;
+        assert!(matches!(ctrl.state(), BoxState::BleAwaitingConfirm { .. }));
+        let rej = ctrl.handle(BoxEvent::RedPressed)?;
+        assert_eq!(rej, vec![BoxAction::BlePairingRejected]);
+        ctrl.handle(BoxEvent::RedReleased)?;
+
+        ctrl.handle(BoxEvent::BlePairingRequested {
+            left: SasColor::Green,
+            right: SasColor::Purple,
+        })?;
+        let conf = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert_eq!(conf, vec![BoxAction::BlePairingConfirmed]);
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        ctrl.finish_ble_onboarding();
+        assert_eq!(*ctrl.state(), BoxState::Idle);
+
+        // 3. Hold Red + Green 15 s -> FactoryResetConfirm -> wrong sequence cancels!
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.handle(BoxEvent::GreenPressed)?;
+        ctrl.clock_mut().advance_ms(15_100);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert!(matches!(ctrl.state(), BoxState::FactoryResetConfirm { .. }));
+        ctrl.handle(BoxEvent::RedReleased)?;
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        // Wrong first press (Green instead of Red) cancels cleanly
+        let none = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert!(none.is_empty());
+        assert_eq!(*ctrl.state(), BoxState::Idle);
+        ctrl.handle(BoxEvent::GreenReleased)?;
+
+        // 4. Repeat 15 s hold + exact `Red -> Green -> Green -> Red` triggers FactoryResetTriggered!
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.handle(BoxEvent::GreenPressed)?;
+        ctrl.clock_mut().advance_ms(15_100);
+        ctrl.handle(BoxEvent::Tick)?;
+        ctrl.handle(BoxEvent::RedReleased)?;
+        ctrl.handle(BoxEvent::GreenReleased)?;
+
+        for is_red in [true, false, false] {
+            let ev = if is_red { BoxEvent::RedPressed } else { BoxEvent::GreenPressed };
+            let rel = if is_red { BoxEvent::RedReleased } else { BoxEvent::GreenReleased };
+            assert!(ctrl.handle(ev)?.is_empty());
+            ctrl.handle(rel)?;
+        }
+        let triggered = ctrl.handle(BoxEvent::RedPressed)?;
+        assert_eq!(triggered, vec![BoxAction::FactoryResetTriggered]);
+        Ok(())
+    }
+
+    #[test]
+    fn color_preview_lasts_4s_with_smooth_fade() -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, _) = setup_provisioned_box()?;
+        ctrl.handle(BoxEvent::AdminPreviewColor {
+            color: ContactColor::Lavande,
+        })?;
+        assert_eq!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::ColorPreview {
+                color: ContactColor::Lavande,
+                fade_pct: 100
+            })
+        );
+        // At 2.0 s: still 100% solid
+        ctrl.clock_mut().advance_ms(2_000);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert_eq!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::ColorPreview {
+                color: ContactColor::Lavande,
+                fade_pct: 100
+            })
+        );
+        // At 3.25 s (mid fade): smooth intermediate value between 1..99
+        ctrl.clock_mut().advance_ms(1_250);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::ColorPreview {
+                color: ContactColor::Lavande,
+                fade_pct
+            }) if (1..99).contains(&fade_pct)
+        ));
+        // At 4.1 s: back to IdleOnline
+        ctrl.clock_mut().advance_ms(900);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert_eq!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::IdleOnline)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unknown_nfc_card_blocks_playback_and_spoken_name_only_plays_without_card()
     -> coucou_core::Result<()> {
         let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
 
-        // Save a custom parent-recorded spoken name for Mamie (400 samples)
         let label_pcm = vec![2_000i16; 400];
         ctrl.store_mut()
             .save_spoken_label(&mamie_id, &encode_audio_pcm_v1(&label_pcm))?;
 
-        // Store one unread voice message from Mamie (100 samples)
         let msg_pcm = vec![-1_500i16; 100];
         let msg_id = Uuid::now_v7();
         ctrl.store_mut().store_inbox_message(
@@ -949,7 +1353,6 @@ mod tests {
             1_700_000_000,
         )?;
 
-        // 1. Place an unassigned NFC card -> enters UnknownCard, blocks Green & Red!
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04UNKNOWN999999".into(),
         })?;
@@ -958,7 +1361,6 @@ mod tests {
         assert!(green_blocked.is_empty());
         ctrl.handle(BoxEvent::GreenReleased)?;
 
-        // 2. Lift unknown card -> returns to Idle, Green plays [spoken_name + 250ms pause + msg]!
         ctrl.handle(BoxEvent::NfcCardRemoved)?;
         assert_eq!(*ctrl.state(), BoxState::Idle);
         let played = ctrl.handle(BoxEvent::GreenPressed)?;
@@ -970,7 +1372,6 @@ mod tests {
             Some(&AudioCall::PlayVoice(expected_combined_len))
         );
 
-        // 3. Place Mamie's real card (speaks name on card tap), then press Green -> plays ONLY msg_pcm!
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04AABBCC112233".into(),
         })?;
