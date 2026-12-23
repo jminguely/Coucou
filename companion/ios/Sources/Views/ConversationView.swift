@@ -58,14 +58,12 @@ struct ConversationView: View {
                                     if playingMessageID == msg.id {
                                         IOSVoiceAudioEngine.shared.stopPlayback()
                                         playingMessageID = nil
-                                    } else {
+                                    } else if !msg.pcmSamples.isEmpty {
                                         playingMessageID = msg.id
                                         store.markPlayed(contactID: contact.id, messageID: msg.id)
-                                        if !msg.pcmSamples.isEmpty {
-                                            IOSVoiceAudioEngine.shared.play(pcm: msg.pcmSamples) {
-                                                if playingMessageID == msg.id {
-                                                    playingMessageID = nil
-                                                }
+                                        IOSVoiceAudioEngine.shared.play(pcm: msg.pcmSamples) {
+                                            if playingMessageID == msg.id {
+                                                playingMessageID = nil
                                             }
                                         }
                                     }
@@ -76,10 +74,10 @@ struct ConversationView: View {
                     .padding(16)
                 }
                 .refreshable {
-                    await store.syncSimulatedBoxes()
+                    await store.syncAll()
                 }
                 .task {
-                    await store.syncSimulatedBoxes()
+                    await store.syncAll()
                 }
 
                 Divider().overlay(CoucouTheme.hairline)
@@ -131,7 +129,15 @@ struct ConversationView: View {
         if !isRecording {
             isRecording = true
             recordingSeconds = 1
-            Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
+            Task {
+                let started = await IOSVoiceAudioEngine.shared.startRecording()
+                if !started {
+                    recordTimer?.invalidate()
+                    recordTimer = nil
+                    isRecording = false
+                    recordingSeconds = 0
+                }
+            }
             recordTimer?.invalidate()
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in
@@ -185,15 +191,19 @@ private struct VoiceBubbleRow: View {
                         activeColor: message.isIncoming ? accentColor : CoucouTheme.listenGreenGlyph
                     )
 
-                    Text("0:\(String(format: "%02d", message.durationSeconds))")
+                    Text(Self.formatDuration(message.durationSeconds))
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(CoucouTheme.inkPrimary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
 
                 HStack(spacing: 6) {
                     Text(message.createdAt, style: .time)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(CoucouTheme.inkTertiary)
+                        .lineLimit(1)
                     Spacer()
                     if !message.isIncoming {
                         Label(
@@ -201,6 +211,7 @@ private struct VoiceBubbleRow: View {
                             systemImage: message.deliveryState == .queued ? "clock.fill" : "checkmark.circle.fill"
                         )
                         .font(.caption)
+                        .lineLimit(1)
                         .foregroundStyle(
                             message.deliveryState == .queued
                             ? CoucouTheme.statusOffline
@@ -210,6 +221,7 @@ private struct VoiceBubbleRow: View {
                         Text("Nouveau")
                             .font(.caption.bold())
                             .foregroundStyle(CoucouTheme.listenGreenGlyph)
+                            .lineLimit(1)
                     }
                 }
             }
@@ -222,5 +234,12 @@ private struct VoiceBubbleRow: View {
 
             if message.isIncoming { Spacer(minLength: 44) }
         }
+    }
+
+    private static func formatDuration(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let mins = clamped / 60
+        let secs = clamped % 60
+        return "\(mins):\(String(format: "%02d", secs))"
     }
 }

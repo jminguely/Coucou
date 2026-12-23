@@ -4,8 +4,8 @@ import UIKit
 #endif
 
 /// 5-step zero-jargon Box Setup Wizard (`PRODUCT.md` Journey 2 — < 3 min to first "Coucou!").
-/// When running on iOS Simulator (`#if DEBUG && targetEnvironment(simulator)`), connects LIVE
-/// to `CoucouSimulator.app` using the pasted Setup QR code so the iPhone is really enrolled!
+/// - On physical iPhone: runs 100% REAL encrypted `CoreBluetooth` GATT onboarding with the Pi 3B (`BlueZ`).
+/// - On Xcode iOS Simulator (`#if DEBUG && targetEnvironment(simulator)`): connects LIVE to `CoucouSimulator.app`.
 struct BoxSetupWizardView: View {
     @Bindable var store: CoucouAppStore
     let ownerName: String
@@ -13,18 +13,26 @@ struct BoxSetupWizardView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var step = 1
     @State private var qrInput = ""
-    @State private var selectedWifi = "Maison-Famille-2.4G"
+    @State private var discoveredNetworks: [String] = []
+    @State private var selectedWifi = ""
     @State private var wifiPassword = ""
     @State private var boxName = "Boîte de Léo"
     @State private var sentTestVoice = false
 
     @State private var isConnecting = false
+    @State private var statusText: String?
+    @State private var showCameraScanner = false
     @State private var errorMessage: String?
+
+    // Real physical iPhone CoreBluetooth + Rust encrypted BLE session
+    @State private var bleTransport: CoreBluetoothOnboardingTransport?
+    @State private var bleSession: CoucouBleClientSession?
+    @State private var enrolledRealBoxID: UUID?
+
+    // Simulator bridge state (DEBUG + Simulator only)
     @State private var connectedSimPort: Int?
     @State private var enrolledPeerNodeIdHex: String?
     @State private var parsedQrSecret: String?
-
-    private let simulatedNetworks = ["Maison-Famille-2.4G", "Livebox-Salon"]
 
     var body: some View {
         NavigationStack {
@@ -47,7 +55,7 @@ struct BoxSetupWizardView: View {
                     Text("Brancher la boîte Coucou")
                         .font(.title2.bold())
                         .fontDesign(.rounded)
-                    Text("Branchez la boîte sur secteur. Dès que l’anneau lumineux respire en bleu, appuyez sur Continuer.")
+                    Text("Branchez la boîte sur secteur. Dès que l’anneau lumineux est bleu, appuyez sur Continuer.")
                         .foregroundStyle(CoucouTheme.inkSecondary)
 
                     LiveLedRingPreview(
@@ -77,51 +85,81 @@ struct BoxSetupWizardView: View {
                     Text("Retournez la boîte et scannez le QR code imprimé dessous. La connexion Bluetooth sécurisée se fait automatiquement.")
                         .foregroundStyle(CoucouTheme.inkSecondary)
 
-                    #if DEBUG && targetEnvironment(simulator)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("Mode Simulateur : collez le QR copié depuis CoucouSimulator.app", systemImage: "hammer.fill")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(CoucouTheme.bleBlue)
-                        TextField("coucou://setup/v1?ble=…", text: $qrInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                        Button {
-                            if let clip = UIPasteboard.general.string {
-                                qrInput = clip
-                                errorMessage = nil
-                            }
-                        } label: {
-                            Label("Coller depuis le presse-papiers", systemImage: "doc.on.clipboard")
-                                .font(.footnote.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
+                    Button {
+                        showCameraScanner = true
+                    } label: {
+                        Label(
+                            qrInput.isEmpty ? "Ouvrir la caméra pour scanner le QR" : "QR scanné — Rescanner",
+                            systemImage: qrInput.isEmpty ? "qrcode.viewfinder" : "checkmark.circle.fill"
+                        )
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(qrInput.isEmpty ? CoucouTheme.bleBlue : CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .padding(14)
-                    .background(CoucouTheme.surfaceSubtle, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    #endif
+                    .buttonStyle(.plain)
+
+                    DisclosureGroup("Ou coller le lien QR manuellement") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField("coucou://setup/v1?ble=…", text: $qrInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption.monospaced())
+                            Button {
+                                #if canImport(UIKit)
+                                if let clip = UIPasteboard.general.string {
+                                    qrInput = clip
+                                    errorMessage = nil
+                                }
+                                #endif
+                            } label: {
+                                Label("Coller depuis le presse-papiers", systemImage: "doc.on.clipboard")
+                                    .font(.footnote.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(.subheadline.weight(.medium))
+
+                    if let statusText {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(statusText)
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
+                    }
 
                     Spacer()
-                    primaryButton("Connexion Bluetooth sécurisée") {
-                        validateQrAndProceed()
+                    primaryButton(isConnecting ? "Connexion Bluetooth…" : "Connexion Bluetooth sécurisée") {
+                        Task { await connectBleAndScanWifi() }
                     }
+                    .disabled(qrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
 
                 case 3:
                     Text("Connecter au Wi-Fi de la maison")
                         .font(.title2.bold())
                         .fontDesign(.rounded)
-                    Text("Choisissez le réseau Wi-Fi 2,4 GHz vu par la boîte.")
+                    Text("Choisissez le réseau Wi-Fi 2,4 GHz détecté par la boîte.")
                         .foregroundStyle(CoucouTheme.inkSecondary)
 
-                    Picker("Réseau Wi-Fi", selection: $selectedWifi) {
-                        ForEach(simulatedNetworks, id: \.self) { ssid in
-                            Text(ssid).tag(ssid)
+                    if !discoveredNetworks.isEmpty {
+                        Picker("Réseau Wi-Fi", selection: $selectedWifi) {
+                            ForEach(discoveredNetworks, id: \.self) { ssid in
+                                Text(ssid).tag(ssid)
+                            }
                         }
+                        .pickerStyle(.inline)
+                        .frame(maxHeight: 115)
                     }
-                    .pickerStyle(.inline)
-                    .frame(maxHeight: 110)
+
+                    TextField("Nom du réseau Wi-Fi (SSID)", text: $selectedWifi)
+                        .padding(12)
+                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
 
                     SecureField("Mot de passe Wi-Fi (8 car. min)", text: $wifiPassword)
-                        .padding(14)
+                        .padding(12)
                         .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
 
@@ -129,11 +167,30 @@ struct BoxSetupWizardView: View {
                         .font(.caption)
                         .foregroundStyle(CoucouTheme.inkTertiary)
 
-                    Spacer()
-                    primaryButton(isConnecting ? "Connexion en cours…" : "Connecter la boîte") {
-                        Task { await enrollLiveOrMock() }
+                    if let statusText {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(statusText)
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
                     }
-                    .disabled(wifiPassword.count < 4 || isConnecting)
+
+                    Spacer()
+                    primaryButton(isConnecting ? "Connexion Wi-Fi…" : "Connecter la boîte au Wi-Fi") {
+                        Task { await configureWifiAndProceed() }
+                    }
+                    .disabled(selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || wifiPassword.count < 8 || isConnecting)
+
+                    if bleSession != nil {
+                        Button("La boîte est déjà sur le bon Wi-Fi — Passer") {
+                            errorMessage = nil
+                            step = 4
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(CoucouTheme.inkSecondary)
+                        .frame(maxWidth: .infinity)
+                    }
 
                 case 4:
                     Text("Donner un nom à cette boîte")
@@ -149,17 +206,26 @@ struct BoxSetupWizardView: View {
                         .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
 
-                    Spacer()
-                    primaryButton("Continuer") {
-                        step = 5
+                    if let statusText {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(statusText)
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
                     }
-                    .disabled(boxName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Spacer()
+                    primaryButton(isConnecting ? "Appairage sécurisé…" : "Valider et appairer") {
+                        Task { await finishRealOrSimEnrollment() }
+                    }
+                    .disabled(boxName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
 
                 default:
                     Text("Envoyez votre premier coucou !")
                         .font(.title2.bold())
                         .fontDesign(.rounded)
-                    Text("Appuyez sur le bouton rouge pour envoyer un petit bonjour à \(boxName). Vous l’entendrez sonner tout de suite sur la boîte.")
+                    Text("Appuyez sur le bouton rouge pour envoyer un petit bonjour à \(boxName). Vous l’entendrez carillonner tout de suite sur la boîte.")
                         .foregroundStyle(CoucouTheme.inkSecondary)
 
                     Button {
@@ -178,14 +244,16 @@ struct BoxSetupWizardView: View {
 
                     Spacer()
                     primaryButton("Terminer l’installation") {
-                        store.completeBoxSetup(
-                            ownerName: ownerName,
-                            boxName: boxName,
-                            wifiSsid: selectedWifi,
-                            sentFirstTestVoice: sentTestVoice,
-                            simPort: connectedSimPort,
-                            myPeerNodeIdHex: enrolledPeerNodeIdHex
-                        )
+                        if enrolledRealBoxID == nil {
+                            store.completeBoxSetup(
+                                ownerName: ownerName,
+                                boxName: boxName,
+                                wifiSsid: selectedWifi.isEmpty ? "Wi-Fi 2,4 GHz" : selectedWifi,
+                                sentFirstTestVoice: sentTestVoice,
+                                simPort: connectedSimPort,
+                                myPeerNodeIdHex: enrolledPeerNodeIdHex
+                            )
+                        }
                         dismiss()
                     }
                 }
@@ -194,29 +262,85 @@ struct BoxSetupWizardView: View {
             .background(CoucouTheme.canvas.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Fermer") { dismiss() }
+                    Button("Fermer") {
+                        Task { await bleTransport?.disconnect() }
+                        dismiss()
+                    }
+                }
+            }
+            .sheet(isPresented: $showCameraScanner) {
+                QRCodeScannerSheet(
+                    title: "QR sous la boîte",
+                    subtitle: "Visez le QR code imprimé sous le boîtier Coucou.",
+                    expectedPrefix: "coucou://setup/v1?"
+                ) { scanned in
+                    qrInput = scanned
+                    errorMessage = nil
+                    Task { await connectBleAndScanWifi() }
                 }
             }
         }
     }
 
-    private func validateQrAndProceed() {
+    // MARK: - Step 2: Real CoreBluetooth BLE Handshake + 2.4 GHz Wi-Fi Scan
+
+    private func connectBleAndScanWifi() async {
         errorMessage = nil
+        let rawQr = qrInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
         #if DEBUG && targetEnvironment(simulator)
-        if !qrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let parsed = SimBoxBridgeClient.parseSetupQr(qrInput) else {
-                errorMessage = "QR code invalide. Copiez le QR dans CoucouSimulator.app puis collez-le ici."
-                return
-            }
+        if let parsed = SimBoxBridgeClient.parseSetupQr(rawQr) {
             connectedSimPort = parsed.simPort
             parsedQrSecret = parsed.secretB64
+            discoveredNetworks = ["Maison-Famille-2.4G", "Livebox-Salon"]
+            selectedWifi = discoveredNetworks[0]
+            step = 3
+            return
         }
         #endif
-        step = 3
+
+        isConnecting = true
+        statusText = "Recherche Bluetooth de la boîte…"
+        defer {
+            isConnecting = false
+            statusText = nil
+        }
+
+        do {
+            let session = try CoucouBleClientSession(setupQrUri: rawQr)
+            let transport = CoreBluetoothOnboardingTransport()
+            try await transport.connect(bleName: session.bleName())
+
+            statusText = "Authentification cryptographique du QR…"
+            let helloReply = try await transport.sendFrame(session.clientHelloBytes())
+            try session.verifyHelloReply(reply: helloReply)
+
+            statusText = "Scan des réseaux Wi-Fi 2,4 GHz par la boîte…"
+            let scanReq = try session.encryptScanWifi()
+            let scanReply = try await transport.sendFrame(scanReq)
+            let nets = try session.decryptWifiList(reply: scanReply)
+
+            bleSession = session
+            bleTransport = transport
+            discoveredNetworks = nets.map(\.ssid)
+            if let first = discoveredNetworks.first {
+                selectedWifi = first
+            }
+            step = 3
+        } catch {
+            await bleTransport?.disconnect()
+            bleTransport = nil
+            bleSession = nil
+            errorMessage = error.localizedDescription
+        }
     }
 
-    private func enrollLiveOrMock() async {
+    // MARK: - Step 3: Encrypted Wi-Fi Configuration over BLE
+
+    private func configureWifiAndProceed() async {
         errorMessage = nil
+        let ssid = selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines)
+
         #if DEBUG && targetEnvironment(simulator)
         if let port = connectedSimPort, let secret = parsedQrSecret {
             isConnecting = true
@@ -226,7 +350,7 @@ struct BoxSetupWizardView: View {
                     port: port,
                     qrSecretB64: secret,
                     adminName: ownerName,
-                    wifiSsid: selectedWifi,
+                    wifiSsid: ssid,
                     wifiPass: wifiPassword,
                     boxName: boxName
                 )
@@ -239,10 +363,89 @@ struct BoxSetupWizardView: View {
             return
         }
         #endif
-        step = 4
+
+        guard let session = bleSession, let transport = bleTransport else {
+            errorMessage = "Session Bluetooth interrompue. Revenez à l’étape précédente."
+            return
+        }
+
+        isConnecting = true
+        statusText = "Connexion de la boîte au réseau « \(ssid) »…"
+        defer {
+            isConnecting = false
+            statusText = nil
+        }
+
+        do {
+            let req = try session.encryptConfigureWifi(ssid: ssid, passphrase: wifiPassword)
+            let reply = try await transport.sendFrame(req)
+            let connectedSsid = try session.decryptWifiConfigured(reply: reply)
+            selectedWifi = connectedSsid
+            step = 4
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
+    // MARK: - Step 4: Admin Enrollment + FinishSetup over BLE -> iroh Handoff
+
+    private func finishRealOrSimEnrollment() async {
+        errorMessage = nil
+
+        #if DEBUG && targetEnvironment(simulator)
+        if connectedSimPort != nil {
+            step = 5
+            return
+        }
+        #endif
+
+        guard let session = bleSession, let transport = bleTransport else {
+            step = 5
+            return
+        }
+
+        isConnecting = true
+        statusText = "Enregistrement de votre iPhone comme Parent Admin…"
+        defer {
+            isConnecting = false
+            statusText = nil
+        }
+
+        do {
+            let cleanName = boxName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let client = try await store.prepareClient(displayName: ownerName.isEmpty ? "Parent" : ownerName)
+            let enrollReq = try session.encryptEnrollAdmin(client: client, boxName: cleanName)
+            let enrollReply = try await transport.sendFrame(enrollReq)
+            let enrolled = try session.decryptAdminEnrolled(client: client, reply: enrollReply)
+
+            statusText = "Fermeture du Bluetooth et passage en P2P chiffré…"
+            if let finReq = try? session.encryptFinishSetup() {
+                _ = try? await transport.sendFrame(finReq)
+            }
+            await transport.disconnect()
+            bleTransport = nil
+            bleSession = nil
+
+            let boxID = await store.registerBleEnrolledBox(
+                ownerName: ownerName.isEmpty ? "Parent" : ownerName,
+                enrolled: enrolled,
+                wifiSsid: selectedWifi.isEmpty ? "Wi-Fi 2,4 GHz" : selectedWifi
+            )
+            enrolledRealBoxID = boxID
+            step = 5
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Step 5: Real First "Coucou!" Test Voice
+
     private func sendFirstTestVoice() async {
+        if let realID = enrolledRealBoxID {
+            store.sendVoiceMessage(to: realID, durationSeconds: 2, pcmSamples: [])
+            sentTestVoice = true
+            return
+        }
         #if DEBUG && targetEnvironment(simulator)
         if let port = connectedSimPort, let peer = enrolledPeerNodeIdHex {
             try? await SimBoxBridgeClient.sendVoice(port: port, peerNodeIdHex: peer, durationMs: 3_000)

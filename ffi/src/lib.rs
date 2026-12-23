@@ -12,7 +12,7 @@ use coucou_core::{
         initiate_ble_handshake,
     },
     crypto::{AckStatus, DeviceIdentity, DeviceKind},
-    protocol::{BoxSettings, ContactColor, InvitePayload, PeerRole},
+    protocol::{AdminCommand, AdminResult, BoxSettings, ContactColor, InvitePayload, PeerRole},
     storage::{CoucouStore, MessageDirection, MessageState, PeerStatus},
     transport::{CoucouNode, TransportMode},
 };
@@ -1341,7 +1341,10 @@ fn handle_ble_cmd_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_frame: &[u8]) ->
                 "BLE: Parent Admin « {} » enregistré !",
                 admin_card.display_name
             ));
-            BleResponse::AdminEnrolled { box_card }
+            BleResponse::AdminEnrolled {
+                box_card,
+                box_iroh_addr_json: String::new(),
+            }
         }
         BleCommand::FinishSetup => {
             guard.controller.finish_ble_onboarding();
@@ -1590,7 +1593,7 @@ impl CoucouCompanionClient {
             let enroll_resp: BleResponse =
                 session.decrypt_payload(&read_ble_packet(&mut stream).await?)?;
             match enroll_resp {
-                BleResponse::AdminEnrolled { box_card } => {
+                BleResponse::AdminEnrolled { box_card, .. } => {
                     // 4. Finish setup so the box disables BLE immediately
                     let fin_req = session.encrypt_payload(&BleCommand::FinishSetup)?;
                     let _ = write_ble_packet(&mut stream, &fin_req).await;
@@ -1623,6 +1626,388 @@ impl CoucouCompanionClient {
             color: FfiContactColor::Ciel,
             is_revoked: false,
         })
+    }
+
+    // ---- Real `iroh` Box Administration (Zero-Terminal iPhone -> Pi 3B) ----
+
+    pub fn admin_get_box_state(&self, box_iroh_addr_json: String) -> Result<FfiAdminBoxState, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let res = self
+            .rt
+            .block_on(self.node.send_admin_command(&addr, AdminCommand::GetBoxState))?;
+        match res {
+            AdminResult::BoxState {
+                settings,
+                unread_count,
+                contacts,
+                ..
+            } => Ok(FfiAdminBoxState {
+                box_name: settings.box_name,
+                max_volume_pct: settings.max_volume_pct,
+                quiet_start_min: settings.quiet_start_min,
+                quiet_end_min: settings.quiet_end_min,
+                unread_count,
+                contacts: contacts
+                    .into_iter()
+                    .map(|c| FfiAdminContactInfo {
+                        node_id_hex: hex::encode(c.node_id),
+                        display_name: c.display_name,
+                        role: c.role.into(),
+                        color: c.color.into(),
+                        card_uid: c.card_uid,
+                        has_spoken_name: c.has_spoken_name,
+                    })
+                    .collect(),
+            }),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_set_settings(
+        &self,
+        box_iroh_addr_json: String,
+        box_name: String,
+        max_volume_pct: u8,
+        quiet_start_min: u16,
+        quiet_end_min: u16,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let settings = BoxSettings {
+            box_name,
+            max_volume_pct,
+            quiet_start_min,
+            quiet_end_min,
+            ..BoxSettings::default()
+        }
+        .sanitized();
+        let res = self
+            .rt
+            .block_on(self.node.send_admin_command(&addr, AdminCommand::SetSettings(settings)))?;
+        match res {
+            AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_update_contact(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+        display_name: String,
+        color: FfiContactColor,
+        mut spoken_pcm_i16: Vec<i16>,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_node_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let spoken_label_audio = if spoken_pcm_i16.is_empty() {
+            None
+        } else {
+            normalize_pcm_i16(&mut spoken_pcm_i16);
+            Some(encode_audio_pcm_v1(&spoken_pcm_i16))
+        };
+        let res = self.rt.block_on(self.node.send_admin_command(
+            &addr,
+            AdminCommand::UpdateContact {
+                peer_node_id,
+                display_name,
+                color: color.into(),
+                spoken_label_audio,
+            },
+        ))?;
+        match res {
+            AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_start_nfc_pairing(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_node_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let res = self.rt.block_on(self.node.send_admin_command(
+            &addr,
+            AdminCommand::StartNfcPairing {
+                peer_node_id,
+                timeout_secs: 30,
+            },
+        ))?;
+        match res {
+            AdminResult::NfcPairingStarted | AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_cancel_nfc_pairing(&self, box_iroh_addr_json: String) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let _ = self
+            .rt
+            .block_on(self.node.send_admin_command(&addr, AdminCommand::CancelNfcPairing))?;
+        Ok(())
+    }
+
+    pub fn admin_preview_led(
+        &self,
+        box_iroh_addr_json: String,
+        color: FfiContactColor,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let _ = self.rt.block_on(
+            self.node
+                .send_admin_command(&addr, AdminCommand::PreviewLedColor(color.into())),
+        )?;
+        Ok(())
+    }
+
+    pub fn admin_create_invite(
+        &self,
+        box_iroh_addr_json: String,
+        role: FfiPeerRole,
+    ) -> Result<String, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let res = self.rt.block_on(self.node.send_admin_command(
+            &addr,
+            AdminCommand::CreateInvite {
+                intended_role: role.into(),
+            },
+        ))?;
+        match res {
+            AdminResult::InviteCreated { invite_uri } => Ok(invite_uri),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object 3: CoucouBleClientSession (Real CoreBluetooth <-> BlueZ Encrypted Onboarding)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAdminContactInfo {
+    pub node_id_hex: String,
+    pub display_name: String,
+    pub role: FfiPeerRole,
+    pub color: FfiContactColor,
+    pub card_uid: Option<String>,
+    pub has_spoken_name: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAdminBoxState {
+    pub box_name: String,
+    pub max_volume_pct: u8,
+    pub quiet_start_min: u16,
+    pub quiet_end_min: u16,
+    pub unread_count: u32,
+    pub contacts: Vec<FfiAdminContactInfo>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiBleEnrolledBox {
+    pub peer: FfiPeerSummary,
+    pub box_iroh_addr_json: String,
+}
+
+#[derive(uniffi::Object)]
+pub struct CoucouBleClientSession {
+    ble_name: String,
+    hello_bytes: Vec<u8>,
+    session: Mutex<BleSession>,
+}
+
+#[uniffi::export]
+impl CoucouBleClientSession {
+    /// Parses a physical `coucou://setup/v1?...` underside QR and prepares the HMAC+X25519 ClientHello.
+    #[uniffi::constructor]
+    pub fn new(setup_qr_uri: String) -> Result<Arc<Self>, FfiError> {
+        let qr = BoxSetupQr::from_uri(setup_qr_uri.trim())?;
+        let (hello_bytes, session) = initiate_ble_handshake(&qr)?;
+        Ok(Arc::new(Self {
+            ble_name: qr.ble_name,
+            hello_bytes,
+            session: Mutex::new(session),
+        }))
+    }
+
+    pub fn ble_name(&self) -> String {
+        self.ble_name.clone()
+    }
+
+    pub fn client_hello_bytes(&self) -> Vec<u8> {
+        self.hello_bytes.clone()
+    }
+
+    pub fn verify_hello_reply(&self, reply: Vec<u8>) -> Result<(), FfiError> {
+        if reply.first().copied() == Some(0x00) {
+            return Ok(());
+        }
+        let msg = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).to_string();
+        Err(FfiError::Unauthorized {
+            message: if msg.is_empty() {
+                "QR code refusé par la boîte Coucou.".into()
+            } else {
+                msg
+            },
+        })
+    }
+
+    pub fn encrypt_scan_wifi(&self) -> Result<Vec<u8>, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        Ok(sess.encrypt_payload(&BleCommand::ScanWifi)?)
+    }
+
+    pub fn decrypt_wifi_list(&self, reply: Vec<u8>) -> Result<Vec<FfiWifiNetwork>, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let resp: BleResponse = sess.decrypt_payload(&reply)?;
+        match resp {
+            BleResponse::WifiList(nets) => Ok(nets
+                .into_iter()
+                .map(|n| FfiWifiNetwork {
+                    ssid: n.ssid,
+                    rssi_dbm: n.rssi_dbm,
+                    secured: n.secured,
+                })
+                .collect()),
+            BleResponse::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected wifi scan response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn encrypt_configure_wifi(
+        &self,
+        ssid: String,
+        passphrase: String,
+    ) -> Result<Vec<u8>, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        Ok(sess.encrypt_payload(&BleCommand::ConfigureWifi { ssid, passphrase })?)
+    }
+
+    pub fn decrypt_wifi_configured(&self, reply: Vec<u8>) -> Result<String, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let resp: BleResponse = sess.decrypt_payload(&reply)?;
+        match resp {
+            BleResponse::WifiConnected { ssid } => Ok(ssid),
+            BleResponse::WifiError { reason } => Err(FfiError::Protocol { message: reason }),
+            BleResponse::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected wifi config response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn encrypt_enroll_admin(
+        &self,
+        client: Arc<CoucouCompanionClient>,
+        box_name: String,
+    ) -> Result<Vec<u8>, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let admin_card = client.node.identity_card();
+        Ok(sess.encrypt_payload(&BleCommand::EnrollAdmin {
+            admin_card,
+            box_name,
+        })?)
+    }
+
+    pub fn decrypt_admin_enrolled(
+        &self,
+        client: Arc<CoucouCompanionClient>,
+        reply: Vec<u8>,
+    ) -> Result<FfiBleEnrolledBox, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        let resp: BleResponse = sess.decrypt_payload(&reply)?;
+        match resp {
+            BleResponse::AdminEnrolled {
+                box_card,
+                box_iroh_addr_json,
+            } => {
+                box_card.verify()?;
+                {
+                    let st = lock_store(&client.store)?;
+                    st.upsert_peer(&box_card, PeerRole::Admin, ContactColor::Ciel, now_unix_secs())?;
+                }
+                Ok(FfiBleEnrolledBox {
+                    peer: FfiPeerSummary {
+                        node_id_hex: hex::encode(box_card.node_id),
+                        display_name: box_card.display_name,
+                        role: FfiPeerRole::Admin,
+                        device_kind: FfiDeviceKind::Box,
+                        color: FfiContactColor::Ciel,
+                        is_revoked: false,
+                    },
+                    box_iroh_addr_json,
+                })
+            }
+            BleResponse::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected enroll response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn encrypt_finish_setup(&self) -> Result<Vec<u8>, FfiError> {
+        let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
+            message: "ble session mutex poisoned".into(),
+        })?;
+        Ok(sess.encrypt_payload(&BleCommand::FinishSetup)?)
     }
 }
 

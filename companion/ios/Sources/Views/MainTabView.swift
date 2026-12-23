@@ -35,6 +35,8 @@ struct MainTabView: View {
 struct MessagesListView: View {
     @Bindable var store: CoucouAppStore
     @State private var showSetupSheet = false
+    @State private var showJoinInviteSheet = false
+    @State private var showResetConfirm = false
 
     var body: some View {
         List {
@@ -100,6 +102,13 @@ struct MessagesListView: View {
                         .padding(.vertical, 4)
                     }
                     .listRowBackground(CoucouTheme.surface)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            store.removeConversation(contactID: contact.id)
+                        } label: {
+                            Label("Supprimer", systemImage: "trash")
+                        }
+                    }
                 }
             }
         }
@@ -107,15 +116,30 @@ struct MessagesListView: View {
         .background(CoucouTheme.canvas)
         .navigationTitle("Messages")
         .refreshable {
-            await store.syncSimulatedBoxes()
+            await store.syncAll()
         }
         .task {
-            await store.syncSimulatedBoxes()
+            await store.syncAll()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showSetupSheet = true
+                Menu {
+                    Button {
+                        showJoinInviteSheet = true
+                    } label: {
+                        Label("Accepter une invitation (QR ou lien)", systemImage: "qrcode.viewfinder")
+                    }
+                    Button {
+                        showSetupSheet = true
+                    } label: {
+                        Label("Configurer une nouvelle boîte", systemImage: "radio.fill")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        showResetConfirm = true
+                    } label: {
+                        Label("Réinitialiser l’app (tests)", systemImage: "arrow.counterclockwise")
+                    }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)
@@ -124,8 +148,26 @@ struct MessagesListView: View {
                 .accessibilityLabel("Ajouter une boîte ou une invitation")
             }
         }
+        .confirmationDialog(
+            "Tout effacer sur cet iPhone ?",
+            isPresented: $showResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Réinitialiser l’app", role: .destructive) {
+                store.resetAllLocalData()
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("Supprime les clés locales, boîtes et vocaux sur ce téléphone pour repartir à zéro.")
+        }
         .sheet(isPresented: $showSetupSheet) {
             BoxSetupWizardView(store: store, ownerName: store.userFirstName)
+        }
+        .sheet(isPresented: $showJoinInviteSheet) {
+            JoinInviteSheet(
+                store: store,
+                relativeName: store.userFirstName.isEmpty ? "Parent" : store.userFirstName
+            )
         }
     }
 }
@@ -165,6 +207,13 @@ struct BoxesListView: View {
                     .padding(.vertical, 4)
                 }
                 .listRowBackground(CoucouTheme.surface)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        store.removeBox(boxID: box.id)
+                    } label: {
+                        Label("Supprimer", systemImage: "trash")
+                    }
+                }
             }
         }
         .scrollContentBackground(.hidden)

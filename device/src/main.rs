@@ -2,15 +2,23 @@
 //!
 //! Supported invocations:
 //! - `coucou-device --version`
+//! - `coucou-device --self-test` (runs full on-device crypto/WAL/iroh/OTA/Wi-Fi self-test on bare Pi 3B)
+//! - `coucou-device --bench-mode --data-dir /tmp/coucou-bench` (interactive SSH bench simulating missing buttons/NFC/LED/audio)
 //! - `coucou-device --ota-guard <app_dir>` (systemd `ExecStartPre` rollback guard)
-//! - `coucou-device --hw-test leds|nfc|buttons` (matches `hardware/WIRING.md` bring-up checklist)
+//! - `coucou-device --print-setup-qr --data-dir /data` (persists & prints underside QR URI)
+//! - `coucou-device --hw-test leds|nfc|buttons|wifi` (matches `hardware/WIRING.md` bring-up checklist)
 //! - `coucou-device --data-dir /data` (runs the embedded daemon)
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use coucou_device::ota_guard::run_ota_guard;
+use coucou_core::{
+    ble::BoxSetupQr,
+    storage::{CoucouStore, write_file_atomic},
+};
+use coucou_device::{daemon::read_hardware_serial, ota_guard::run_ota_guard};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -44,6 +52,67 @@ fn main() -> ExitCode {
         }
     }
 
+    if args.iter().any(|a| a == "--self-test") {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("coucou-device: failed to start async runtime: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(coucou_device::bench::run_self_test()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("SELF-TEST FAILED: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--bench-mode") {
+        let data_dir = args
+            .iter()
+            .position(|a| a == "--data-dir")
+            .and_then(|pos| args.get(pos + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/coucou-bench"));
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("coucou-device: failed to start async runtime: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(coucou_device::bench::run_bench_mode(&data_dir)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("BENCH MODE ERROR: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--print-setup-qr") {
+        let data_dir = args
+            .iter()
+            .position(|a| a == "--data-dir")
+            .and_then(|pos| args.get(pos + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data"));
+        return print_or_create_setup_qr(&data_dir);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--assign-nfc") {
+        let uid = args.get(pos + 1).cloned().unwrap_or_default();
+        let data_dir = args
+            .iter()
+            .position(|a| a == "--data-dir")
+            .and_then(|p| args.get(p + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data"));
+        return assign_nfc_to_first_peer(&data_dir, &uid);
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--hw-test") {
         let target = args.get(pos + 1).map(String::as_str).unwrap_or("help");
         return run_hw_test(target);
@@ -74,10 +143,107 @@ fn main() -> ExitCode {
     println!(
         "coucou-device v{} — embedded daemon ready.\n\
          Usage:\n\
+         \x20 coucou-device --self-test\n\
+         \x20 coucou-device --bench-mode --data-dir /tmp/coucou-bench\n\
          \x20 coucou-device --ota-guard /data/app\n\
-         \x20 coucou-device --hw-test leds|nfc|buttons\n\
+         \x20 coucou-device --print-setup-qr --data-dir /data\n\
+         \x20 coucou-device --hw-test leds|nfc|buttons|wifi\n\
          \x20 coucou-device --data-dir /data",
         env!("CARGO_PKG_VERSION")
+    );
+    ExitCode::SUCCESS
+}
+
+/// Generates (once) or reloads `/data/identity/setup_qr.secret` and prints the underside QR URI.
+fn print_or_create_setup_qr(data_dir: &PathBuf) -> ExitCode {
+    let serial = read_hardware_serial();
+    let (_store, identity) = match CoucouStore::open(data_dir, &serial, None) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Failed to open Coucou store at {}: {e}", data_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let secret_path = data_dir.join("identity/setup_qr.secret");
+    let secret: [u8; 16] = if secret_path.exists() {
+        match fs::read(&secret_path).ok().and_then(|b| b.try_into().ok()) {
+            Some(s) => s,
+            None => {
+                eprintln!("Corrupt setup_qr.secret at {}", secret_path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
+        let fresh = BoxSetupQr::generate(format!("Coucou-{short}"), &identity);
+        if let Err(e) = write_file_atomic(&secret_path, &fresh.secret) {
+            eprintln!("Failed to save setup_qr.secret: {e}");
+            return ExitCode::FAILURE;
+        }
+        fresh.secret
+    };
+
+    let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
+    let qr = BoxSetupQr {
+        ble_name: format!("Coucou-{short}"),
+        box_x25519_pk: identity.x25519_public_bytes(),
+        secret,
+    };
+    println!("=== Coucou Box Setup QR (stick underneath Teko 215P.5) ===");
+    println!("BLE Name : {}", qr.ble_name);
+    println!("NodeId   : {}", identity.node_id_hex());
+    println!("QR URI   : {}", qr.to_uri());
+    ExitCode::SUCCESS
+}
+
+/// Binds a physical NFC card UID (e.g. `8995BEE6`) to the first paired peer in `data_dir`.
+fn assign_nfc_to_first_peer(data_dir: &PathBuf, uid: &str) -> ExitCode {
+    let uid = uid.trim().to_ascii_uppercase();
+    if uid.is_empty() {
+        eprintln!("Usage: coucou-device --assign-nfc <UID> --data-dir /data");
+        return ExitCode::FAILURE;
+    }
+    let serial = read_hardware_serial();
+    let (store, _identity) = match CoucouStore::open(data_dir, &serial, None) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Failed to open Coucou store at {}: {e}", data_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let peers = match store.list_active_peers() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to list peers: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Prefer an Admin peer (e.g. parent iPhone), otherwise first active peer.
+    let target = peers
+        .iter()
+        .find(|p| p.role == coucou_core::protocol::PeerRole::Admin)
+        .or_else(|| peers.first());
+    let Some(peer) = target else {
+        eprintln!(
+            "No paired peer found in {}. Pair your iPhone first using --bench-mode `invite admin`.",
+            data_dir.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_700_000_000);
+    if let Err(e) = store.assign_nfc_card(&uid, &peer.node_id, now) {
+        eprintln!("Failed to assign NFC card: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "NFC card '{}' assigned to '{}' ({:?}, color={})!",
+        uid,
+        peer.display_name,
+        peer.role,
+        peer.color.id()
     );
     ExitCode::SUCCESS
 }
@@ -153,8 +319,21 @@ fn run_hw_test(target: &str) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "wifi" => {
+            println!("Scanning 2.4 GHz Wi-Fi networks via nmcli...");
+            let nets = coucou_device::drivers::wifi_nmcli::scan_wifi_24ghz_linux();
+            for n in nets {
+                println!(
+                    "  - {} ({} dBm, {})",
+                    n.ssid,
+                    n.rssi_dbm,
+                    if n.secured { "secured" } else { "open" }
+                );
+            }
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("Unknown --hw-test target '{target}'. Use: leds | nfc | buttons");
+            eprintln!("Unknown --hw-test target '{target}'. Use: leds | nfc | buttons | wifi");
             ExitCode::FAILURE
         }
     }

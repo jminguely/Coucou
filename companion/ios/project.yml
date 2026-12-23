@@ -9,10 +9,12 @@ settings:
   base:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    SWIFT_VERSION: "6.0"
+    SWIFT_VERSION: "5.10"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_CFBundleDisplayName: Coucou
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
     INFOPLIST_KEY_NSMicrophoneUsageDescription: "Coucou utilise le micro pour enregistrer vos messages vocaux et les prénoms des cartes photo."
     INFOPLIST_KEY_NSCameraUsageDescription: "Coucou utilise la caméra pour scanner le QR code sous la boîte ou une invitation familiale."
     INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Coucou utilise le Bluetooth uniquement lors de l'installation ou du changement de Wi-Fi de votre boîte."
@@ -24,8 +26,16 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+    dependencies:
+      - framework: Frameworks/CoucouFFI.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ch.helvet.coucou.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        OTHER_LDFLAGS:
+          - "-framework Security"
+          - "-framework SystemConfiguration"
+          - "-lresolv"

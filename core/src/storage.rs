@@ -564,6 +564,47 @@ impl CoucouStore {
         self.at_rest.decrypt_blob(&msg_id.to_string(), &sealed)
     }
 
+    /// Updates a paired contact's display name and calibrated LED color.
+    pub fn update_peer_profile(
+        &self,
+        node_id: &[u8; 32],
+        display_name: &str,
+        color: ContactColor,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE peers SET display_name = ?1, color_id = ?2 WHERE node_id = ?3",
+            params![display_name, color.id(), node_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Encrypts and persists a parent-recorded spoken contact name in `blobs/labels/<peer_hex>.enc`.
+    pub fn save_spoken_label(&self, peer_node_id: &[u8; 32], plaintext_audio: &[u8]) -> Result<()> {
+        let hex_id = hex::encode(peer_node_id);
+        let full = self.data_dir.join(format!("blobs/labels/{hex_id}.enc"));
+        let encrypted = self.at_rest.encrypt_blob(&format!("label:{hex_id}"), plaintext_audio)?;
+        write_file_atomic(&full, &encrypted)
+    }
+
+    /// Returns whether an encrypted spoken contact name exists on disk for `peer_node_id`.
+    pub fn has_spoken_label(&self, peer_node_id: &[u8; 32]) -> bool {
+        let hex_id = hex::encode(peer_node_id);
+        self.data_dir.join(format!("blobs/labels/{hex_id}.enc")).exists()
+    }
+
+    /// Loads and decrypts a parent-recorded spoken contact name if present.
+    pub fn read_spoken_label(&self, peer_node_id: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let hex_id = hex::encode(peer_node_id);
+        let full = self.data_dir.join(format!("blobs/labels/{hex_id}.enc"));
+        if !full.exists() {
+            return Ok(None);
+        }
+        let sealed = fs::read(full)?;
+        Ok(Some(
+            self.at_rest.decrypt_blob(&format!("label:{hex_id}"), &sealed)?,
+        ))
+    }
+
     /// Applies an incoming `DeliveryAck`: marks message Received/Played and purges the outbox blob.
     pub fn apply_delivery_ack(&self, msg_id: Uuid, status: AckStatus, now_utc: i64) -> Result<()> {
         let rel: Option<String> = self

@@ -32,16 +32,36 @@ private final class AudioSampleBuffer: @unchecked Sendable {
     }
 }
 
-/// Native iOS `AVAudioEngine` voice recorder & player (24 kHz mono Int16 PCM).
+/// Bridges `AVAudioPlayerDelegate` completion back to `@MainActor`.
+private final class PlaybackDelegateBridge: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    private let onComplete: @MainActor () -> Void
+
+    init(onComplete: @escaping @MainActor () -> Void) {
+        self.onComplete = onComplete
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let cb = onComplete
+        Task { @MainActor in cb() }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let cb = onComplete
+        Task { @MainActor in cb() }
+    }
+}
+
+/// Native iOS voice recorder (`AVAudioEngine`, fresh per capture) & player (`AVAudioPlayer` over WAV).
+/// Separating capture and playback avoids `AVAudioSession` category/reset glitches on physical iPhones.
 /// Requests microphone permission strictly just-in-time (`PRODUCT.md` / `Helvet` rule).
 @MainActor
 public final class IOSVoiceAudioEngine {
     public static let shared = IOSVoiceAudioEngine()
 
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var recordEngine: AVAudioEngine?
     private let sampleBuffer = AudioSampleBuffer()
-    private var isAttached = false
+    private var audioPlayer: AVAudioPlayer?
+    private var playerDelegate: PlaybackDelegateBridge?
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -57,13 +77,17 @@ public final class IOSVoiceAudioEngine {
         let granted = await AVAudioApplication.requestRecordPermission()
         guard granted else { return false }
 
+        stopPlayback()
+        teardownRecordEngine()
+
         configureSession(playAndRecord: true)
-        attachPlayerIfNeeded()
         sampleBuffer.begin()
 
+        let engine = AVAudioEngine()
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            _ = sampleBuffer.finish()
             return false
         }
 
@@ -71,7 +95,6 @@ public final class IOSVoiceAudioEngine {
         let bufferSink = sampleBuffer
         let converter = AVAudioConverter(from: hwFormat, to: target)
 
-        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
             guard let converter else { return }
             let ratio = 24_000.0 / hwFormat.sampleRate
@@ -99,52 +122,60 @@ public final class IOSVoiceAudioEngine {
             bufferSink.append(chunk)
         }
 
-        if !engine.isRunning {
-            try? engine.start()
+        engine.prepare()
+        do {
+            try engine.start()
+            recordEngine = engine
+            return true
+        } catch {
+            input.removeTap(onBus: 0)
+            _ = sampleBuffer.finish()
+            return false
         }
-        return true
     }
 
     public func stopRecording() -> [Int16] {
-        engine.inputNode.removeTap(onBus: 0)
+        teardownRecordEngine()
         return sampleBuffer.finish()
     }
 
+    /// Plays 24 kHz mono Int16 PCM reliably over the iPhone loudspeaker via `AVAudioPlayer`.
     public func play(pcm: [Int16], onFinished: (@MainActor () -> Void)? = nil) {
         guard !pcm.isEmpty else {
             onFinished?()
             return
         }
+        stopPlayback()
+        teardownRecordEngine()
         configureSession(playAndRecord: false)
-        attachPlayerIfNeeded()
 
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: targetFormat,
-            frameCapacity: AVAudioFrameCount(pcm.count)
-        ) else {
+        let wavData = Self.makeWavData(from: pcm, sampleRate: 24_000)
+        do {
+            let player = try AVAudioPlayer(data: wavData)
+            let delegate = PlaybackDelegateBridge { [weak self] in
+                self?.audioPlayer = nil
+                self?.playerDelegate = nil
+                onFinished?()
+            }
+            player.delegate = delegate
+            player.volume = 1.0
+            player.prepareToPlay()
+            audioPlayer = player
+            playerDelegate = delegate
+            if !player.play() {
+                audioPlayer = nil
+                playerDelegate = nil
+                onFinished?()
+            }
+        } catch {
             onFinished?()
-            return
         }
-        buffer.frameLength = AVAudioFrameCount(pcm.count)
-        if let ch = buffer.floatChannelData?[0] {
-            for i in 0..<pcm.count {
-                ch[i] = Float(pcm[i]) / 32_768.0
-            }
-        }
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        playerNode.stop()
-        playerNode.scheduleBuffer(buffer, at: nil, options: []) {
-            if let onFinished {
-                Task { @MainActor in onFinished() }
-            }
-        }
-        playerNode.play()
     }
 
     public func stopPlayback() {
-        playerNode.stop()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        playerDelegate = nil
     }
 
     public static func extractWaveform(from pcm: [Int16], bars: Int = 28) -> [CGFloat] {
@@ -196,20 +227,61 @@ public final class IOSVoiceAudioEngine {
         return out
     }
 
-    private func attachPlayerIfNeeded() {
-        guard !isAttached else { return }
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: targetFormat)
-        isAttached = true
+    /// Wraps raw mono `Int16` PCM samples in a standard 44-byte RIFF/WAVE header.
+    private static func makeWavData(from pcm: [Int16], sampleRate: UInt32) -> Data {
+        let dataSize = UInt32(pcm.count * 2)
+        let riffSize = 36 + dataSize
+        let byteRate = sampleRate * 2
+        var wav = Data(capacity: Int(44 + dataSize))
+
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendU32(riffSize)
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendU32(16)                                    // PCM fmt chunk size
+        appendU16(1)                                     // AudioFormat = 1 (PCM)
+        appendU16(1)                                     // NumChannels = 1 (mono)
+        appendU32(sampleRate)
+        appendU32(byteRate)
+        appendU16(2)                                     // BlockAlign
+        appendU16(16)                                    // BitsPerSample
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendU32(dataSize)
+        for sample in pcm {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        return wav
+    }
+
+    private func teardownRecordEngine() {
+        if let engine = recordEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            recordEngine = nil
+        }
     }
 
     private func configureSession(playAndRecord: Bool) {
         let session = AVAudioSession.sharedInstance()
         do {
             if playAndRecord {
-                try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+                )
             } else {
-                try session.setCategory(.playback, mode: .spokenAudio)
+                try session.setCategory(.playback, mode: .default)
             }
             try session.setActive(true)
         } catch {

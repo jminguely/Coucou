@@ -181,9 +181,11 @@ impl InvitePayload {
     }
 
     pub fn from_uri(uri: &str) -> Result<Self> {
-        let encoded = uri
+        let rest = uri
+            .trim()
             .strip_prefix("coucou://invite/v1?p=")
             .ok_or_else(|| CoucouError::Protocol("invalid invite URI prefix".into()))?;
+        let encoded = rest.split('&').next().unwrap_or(rest);
         if encoded.len() > MAX_UNAUTH_FRAME_BYTES * 2 {
             return Err(CoucouError::Protocol("invite URI too large".into()));
         }
@@ -224,6 +226,20 @@ pub enum AdminCommand {
     },
     CancelNfcPairing,
     PreviewLedColor(ContactColor),
+    CreateInvite {
+        intended_role: PeerRole,
+    },
+}
+
+/// Summary of a paired contact returned to a box Admin over `iroh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminContactInfo {
+    pub node_id: [u8; 32],
+    pub display_name: String,
+    pub role: PeerRole,
+    pub color: ContactColor,
+    pub card_uid: Option<String>,
+    pub has_spoken_name: bool,
 }
 
 /// Result returned by a Coucou box for an `AdminCommand`.
@@ -235,8 +251,13 @@ pub enum AdminResult {
         unread_count: u32,
         peer_count: u32,
         nfc_card_count: u32,
+        #[serde(default)]
+        contacts: Vec<AdminContactInfo>,
     },
     NfcPairingStarted,
+    InviteCreated {
+        invite_uri: String,
+    },
     Error(String),
 }
 

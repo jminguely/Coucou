@@ -4,8 +4,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{Endpoint, EndpointAddr, endpoint::presets};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -16,11 +17,23 @@ use crate::{
         VoicePayload,
     },
     protocol::{
-        AdminCommand, AdminResult, COUCOU_ALPN, ContactColor, InvitePayload, MAX_FRAME_BYTES,
-        MAX_UNAUTH_FRAME_BYTES, PeerRole, WireFrame, decode_wire_frame, encode_wire_frame,
+        AdminCommand, AdminContactInfo, AdminResult, COUCOU_ALPN, ContactColor, InvitePayload,
+        MAX_FRAME_BYTES, MAX_UNAUTH_FRAME_BYTES, PeerRole, WireFrame, decode_wire_frame,
+        encode_wire_frame,
     },
     storage::{CoucouStore, PeerStatus},
 };
+
+/// Real-time hardware hook emitted when an authenticated `Admin` triggers a physical box action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminHookEvent {
+    StartNfcPairing {
+        peer_node_id: [u8; 32],
+        color: ContactColor,
+    },
+    CancelNfcPairing,
+    PreviewLedColor(ContactColor),
+}
 
 /// Mode of `iroh` endpoint binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +64,19 @@ impl CoucouNode {
         device_kind: DeviceKind,
         store: Arc<Mutex<CoucouStore>>,
     ) -> Result<Self> {
+        Self::start_with_admin_hook(mode, identity, display_name, device_kind, store, None).await
+    }
+
+    /// Spawns a live `iroh` endpoint with an optional hook forwarding live `Admin` hardware events
+    /// (NFC pairing mode, LED preview) directly into the device hardware loop.
+    pub async fn start_with_admin_hook(
+        mode: TransportMode,
+        identity: DeviceIdentity,
+        display_name: impl Into<String>,
+        device_kind: DeviceKind,
+        store: Arc<Mutex<CoucouStore>>,
+        admin_tx: Option<mpsc::UnboundedSender<AdminHookEvent>>,
+    ) -> Result<Self> {
         let display_name = display_name.into();
         let builder = match mode {
             TransportMode::Internet => Endpoint::builder(presets::N0),
@@ -78,9 +104,11 @@ impl CoucouNode {
                         let id = id_clone.clone();
                         let name = name_clone.clone();
                         let st = Arc::clone(&store_clone);
+                        let ep = ep_clone.clone();
+                        let hook = admin_tx.clone();
                         tokio::spawn(async move {
                             if let Ok(conn) = incoming.await {
-                                let _ = handle_connection(conn, id, name, device_kind, st).await;
+                                let _ = handle_connection(conn, ep, id, name, device_kind, st, hook).await;
                             }
                         });
                     }
@@ -362,10 +390,12 @@ impl CoucouNode {
 
 async fn handle_connection(
     conn: iroh::endpoint::Connection,
+    endpoint: Endpoint,
     identity: DeviceIdentity,
     display_name: String,
     device_kind: DeviceKind,
     store: Arc<Mutex<CoucouStore>>,
+    admin_tx: Option<mpsc::UnboundedSender<AdminHookEvent>>,
 ) -> Result<()> {
     let remote_id: [u8; 32] = *conn.remote_id().as_bytes();
 
@@ -463,7 +493,7 @@ async fn handle_connection(
                         message: "admin role required".into(),
                     }
                 } else {
-                    handle_admin_command(&store, cmd)
+                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), cmd, now)
                 }
             }
             _ => WireFrame::Error {
@@ -573,7 +603,16 @@ fn handle_voice_envelope(
     WireFrame::DeliveryAck(ack)
 }
 
-fn handle_admin_command(store: &Arc<Mutex<CoucouStore>>, cmd: AdminCommand) -> WireFrame {
+#[allow(clippy::too_many_arguments)]
+fn handle_admin_command(
+    store: &Arc<Mutex<CoucouStore>>,
+    endpoint: &Endpoint,
+    identity: &DeviceIdentity,
+    device_kind: DeviceKind,
+    admin_tx: Option<&mpsc::UnboundedSender<AdminHookEvent>>,
+    cmd: AdminCommand,
+    now: i64,
+) -> WireFrame {
     let st = match lock_store(store) {
         Ok(s) => s,
         Err(e) => {
@@ -585,13 +624,34 @@ fn handle_admin_command(store: &Arc<Mutex<CoucouStore>>, cmd: AdminCommand) -> W
             let res = (|| -> Result<AdminResult> {
                 let settings = st.get_settings()?;
                 let unread_count = st.list_unread_inbox(None)?.len() as u32;
-                let peer_count = st.list_active_peers()?.len() as u32;
-                let nfc_card_count = st.count_nfc_cards()?;
+                let peers = st.list_active_peers()?;
+                let cards = st.list_nfc_cards()?;
+                let peer_count = peers.len() as u32;
+                let nfc_card_count = cards.len() as u32;
+                let contacts = peers
+                    .into_iter()
+                    .map(|p| {
+                        let card_uid = cards
+                            .iter()
+                            .find(|(_, pid)| *pid == p.node_id)
+                            .map(|(uid, _)| uid.clone());
+                        let has_spoken_name = st.has_spoken_label(&p.node_id);
+                        AdminContactInfo {
+                            node_id: p.node_id,
+                            display_name: p.display_name,
+                            role: p.role,
+                            color: p.color,
+                            card_uid,
+                            has_spoken_name,
+                        }
+                    })
+                    .collect();
                 Ok(AdminResult::BoxState {
                     settings,
                     unread_count,
                     peer_count,
                     nfc_card_count,
+                    contacts,
                 })
             })();
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
@@ -604,12 +664,66 @@ fn handle_admin_command(store: &Arc<Mutex<CoucouStore>>, cmd: AdminCommand) -> W
             Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
             Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
         },
-        AdminCommand::StartNfcPairing { .. } => {
+        AdminCommand::UpdateContact {
+            peer_node_id,
+            display_name,
+            color,
+            spoken_label_audio,
+        } => {
+            let res = (|| -> Result<()> {
+                st.update_peer_profile(&peer_node_id, &display_name, color)?;
+                if let Some(audio) = spoken_label_audio
+                    && !audio.is_empty()
+                {
+                    st.save_spoken_label(&peer_node_id, &audio)?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
+                Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
+            }
+        }
+        AdminCommand::StartNfcPairing { peer_node_id, .. } => {
+            let color = st
+                .get_peer(&peer_node_id)
+                .ok()
+                .flatten()
+                .map(|p| p.color)
+                .unwrap_or(ContactColor::Ciel);
+            if let Some(tx) = admin_tx {
+                let _ = tx.send(AdminHookEvent::StartNfcPairing { peer_node_id, color });
+            }
             WireFrame::AdminResult(AdminResult::NfcPairingStarted)
         }
-        AdminCommand::CancelNfcPairing
-        | AdminCommand::PreviewLedColor(_)
-        | AdminCommand::UpdateContact { .. } => WireFrame::AdminResult(AdminResult::Ok),
+        AdminCommand::CancelNfcPairing => {
+            if let Some(tx) = admin_tx {
+                let _ = tx.send(AdminHookEvent::CancelNfcPairing);
+            }
+            WireFrame::AdminResult(AdminResult::Ok)
+        }
+        AdminCommand::PreviewLedColor(color) => {
+            if let Some(tx) = admin_tx {
+                let _ = tx.send(AdminHookEvent::PreviewLedColor(color));
+            }
+            WireFrame::AdminResult(AdminResult::Ok)
+        }
+        AdminCommand::CreateInvite { intended_role } => {
+            let res = (|| -> Result<AdminResult> {
+                let box_name = st.get_settings()?.box_name;
+                let card = identity.signed_card(box_name, device_kind);
+                let invite = InvitePayload::generate(card, intended_role, now);
+                st.register_invite(&invite)?;
+                let base_uri = invite.to_uri()?;
+                let addr_json = serde_json::to_string(&endpoint.addr())
+                    .map_err(|e| CoucouError::Protocol(format!("addr serialize: {e}")))?;
+                let addr_b64 = URL_SAFE_NO_PAD.encode(addr_json.as_bytes());
+                Ok(AdminResult::InviteCreated {
+                    invite_uri: format!("{base_uri}&addr={addr_b64}"),
+                })
+            })();
+            WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
+        }
     }
 }
 

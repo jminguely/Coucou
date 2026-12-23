@@ -1,4 +1,8 @@
+import CoreImage.CIFilterBuiltins
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Managed Coucou Box administration screen: volume cap, quiet hours, contacts &
 /// 3-step NFC photo card wizard, invite QR/link sheet, and guided Wi-Fi reconfiguration.
@@ -6,9 +10,11 @@ struct BoxDetailView: View {
     @Bindable var store: CoucouAppStore
     @Binding var box: ManagedCoucouBox
 
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedContactForNfc: FamilyContactItem?
     @State private var showInviteSheet = false
     @State private var showWifiSheet = false
+    @State private var showDeleteConfirm = false
 
     var body: some View {
         List {
@@ -79,8 +85,8 @@ struct BoxDetailView: View {
                     }
                     Slider(value: $box.maxVolumePct, in: 20...100, step: 5) { editing in
                         if !editing {
-                            #if DEBUG && targetEnvironment(simulator)
                             if let port = box.simPort {
+                                #if DEBUG && targetEnvironment(simulator)
                                 Task {
                                     await SimBoxBridgeClient.updateSettings(
                                         port: port,
@@ -89,8 +95,12 @@ struct BoxDetailView: View {
                                         quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
                                     )
                                 }
+                                #else
+                                _ = port
+                                #endif
+                            } else {
+                                Task { await store.saveRealBoxSettings(boxID: box.id) }
                             }
-                            #endif
                         }
                     }
                     .tint(CoucouTheme.listenGreenFill)
@@ -117,6 +127,31 @@ struct BoxDetailView: View {
                 }
                 .listRowBackground(CoucouTheme.surface)
             }
+
+            Section {
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Label("Supprimer cette boîte de l’app", systemImage: "trash")
+                }
+                .listRowBackground(CoucouTheme.surface)
+            } footer: {
+                Text("Retire cette boîte et sa conversation locale de votre téléphone.")
+            }
+        }
+        .confirmationDialog(
+            "Supprimer « \(box.name) » ?",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Supprimer", role: .destructive) {
+                let idToDelete = box.id
+                dismiss()
+                store.removeBox(boxID: idToDelete)
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("Vous pourrez la ré-appairer à tout moment avec un nouveau lien ou QR d’invitation.")
         }
         .scrollContentBackground(.hidden)
         .background(CoucouTheme.canvas)
@@ -124,22 +159,38 @@ struct BoxDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $selectedContactForNfc) { contact in
             NfcCardPairingSheet(
+                store: store,
+                boxID: box.id,
                 boxName: box.name,
                 simPort: box.simPort,
                 contact: contact
             ) { chosenColor, cardUid in
                 store.pairNfcCard(boxID: box.id, contactID: contact.id, color: chosenColor, cardUid: cardUid)
-                Task { await store.syncSimulatedBoxes() }
+                Task {
+                    if box.simPort != nil {
+                        await store.syncSimulatedBoxes()
+                    } else {
+                        await store.refreshRealBoxState(boxID: box.id)
+                    }
+                }
             }
         }
         .refreshable {
-            await store.syncSimulatedBoxes()
+            if box.simPort != nil {
+                await store.syncSimulatedBoxes()
+            } else {
+                await store.refreshRealBoxState(boxID: box.id)
+            }
         }
         .task {
-            await store.syncSimulatedBoxes()
+            if box.simPort != nil {
+                await store.syncSimulatedBoxes()
+            } else {
+                await store.refreshRealBoxState(boxID: box.id)
+            }
         }
         .sheet(isPresented: $showInviteSheet) {
-            InviteRelativeSheet(boxName: box.name)
+            InviteRelativeSheet(store: store, boxID: box.id, boxName: box.name, isSimulated: box.simPort != nil)
         }
         .sheet(isPresented: $showWifiSheet) {
             ChangeWifiSheet(boxName: box.name)
@@ -150,6 +201,8 @@ struct BoxDetailView: View {
 /// 3-step NFC photo card wizard (`PRODUCT.md` Journey 4):
 /// 1) Record spoken name -> 2) Pick 1 of 8 calibrated LED colors -> 3) Place blank card on box.
 private struct NfcCardPairingSheet: View {
+    @Bindable var store: CoucouAppStore
+    let boxID: UUID
     let boxName: String
     let simPort: Int?
     let contact: FamilyContactItem
@@ -161,13 +214,18 @@ private struct NfcCardPairingSheet: View {
     @State private var recordedLabelPcm: [Int16] = []
     @State private var selectedColor: CoucouContactColor
     @State private var waitingForBoxCard = false
+    @State private var pairingError: String?
 
     init(
+        store: CoucouAppStore,
+        boxID: UUID,
         boxName: String,
         simPort: Int?,
         contact: FamilyContactItem,
         onPaired: @escaping (CoucouContactColor, String?) -> Void
     ) {
+        self.store = store
+        self.boxID = boxID
         self.boxName = boxName
         self.simPort = simPort
         self.contact = contact
@@ -245,11 +303,15 @@ private struct NfcCardPairingSheet: View {
                         ForEach(CoucouContactColor.allCases) { color in
                             Button {
                                 selectedColor = color
-                                #if DEBUG && targetEnvironment(simulator)
                                 if let port = simPort {
+                                    #if DEBUG && targetEnvironment(simulator)
                                     Task { await SimBoxBridgeClient.previewLed(port: port, colorId: color.rawValue) }
+                                    #else
+                                    _ = port
+                                    #endif
+                                } else {
+                                    Task { await store.previewRealBoxLed(boxID: boxID, color: color) }
                                 }
-                                #endif
                             } label: {
                                 VStack(spacing: 6) {
                                     Circle()
@@ -293,62 +355,102 @@ private struct NfcCardPairingSheet: View {
                     LiveLedRingPreview(
                         ringColor: selectedColor.uiColor,
                         centerSymbol: "wave.3.up",
-                        caption: waitingForBoxCard ? "Boîte prête — en attente de la carte vierge…" : "En attente d’une carte sur la boîte (30 s)…"
+                        caption: waitingForBoxCard ? "Boîte prête — posez la carte sur l’anneau lumineux…" : "Activation du lecteur NFC sur la boîte…"
                     )
 
-                    Spacer()
-
-                    if simPort == nil {
-                        Button("Confirmer la détection") {
-                            onPaired(selectedColor, nil)
-                            dismiss()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(CoucouTheme.listenGreenFill)
-                        .controlSize(.large)
-                        .frame(maxWidth: .infinity)
+                    if let pairingError {
+                        Text(pairingError)
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.talkRedGlyph)
                     }
+
+                    Spacer()
                 }
             }
             .padding(24)
             .background(CoucouTheme.canvas.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Fermer") { dismiss() }
+                    Button("Fermer") {
+                        if simPort == nil {
+                            Task { await store.cancelRealNfcPairing(boxID: boxID) }
+                        }
+                        dismiss()
+                    }
                 }
             }
         }
     }
 
     private func startLiveBoxPairingAndPoll() async {
+        pairingError = nil
+        guard let peerHex = contact.peerNodeIdHex else { return }
+
         #if DEBUG && targetEnvironment(simulator)
-        guard let port = simPort, let peerHex = contact.peerNodeIdHex else { return }
-        waitingForBoxCard = true
-        try? await SimBoxBridgeClient.startNfcPairing(
-            port: port,
-            peerNodeIdHex: peerHex,
-            colorId: selectedColor.rawValue
-        )
-        // Poll until the user clicks "Poser une carte vierge" in CoucouSimulator.app (up to 35 s)
-        for _ in 0..<45 {
-            try? await Task.sleep(for: .milliseconds(750))
-            if let status = try? await SimBoxBridgeClient.fetchStatus(port: port),
-               let peer = status.peers.first(where: { $0.node_id_hex == peerHex }),
-               let uid = peer.card_uid {
-                onPaired(selectedColor, uid)
-                dismiss()
-                return
+        if let port = simPort {
+            waitingForBoxCard = true
+            try? await SimBoxBridgeClient.startNfcPairing(
+                port: port,
+                peerNodeIdHex: peerHex,
+                colorId: selectedColor.rawValue
+            )
+            for _ in 0..<45 {
+                try? await Task.sleep(for: .milliseconds(750))
+                if let status = try? await SimBoxBridgeClient.fetchStatus(port: port),
+                   let peer = status.peers.first(where: { $0.node_id_hex == peerHex }),
+                   let uid = peer.card_uid {
+                    onPaired(selectedColor, uid)
+                    dismiss()
+                    return
+                }
             }
+            waitingForBoxCard = false
+            return
         }
-        waitingForBoxCard = false
         #endif
+
+        // Physical Raspberry Pi 3B over real `iroh` AdminCommand!
+        let previousUid = contact.cardUid
+        do {
+            try await store.updateContactAndStartRealNfcPairing(
+                boxID: boxID,
+                peerNodeIdHex: peerHex,
+                displayName: contact.name,
+                color: selectedColor,
+                spokenPcm: recordedLabelPcm
+            )
+            waitingForBoxCard = true
+            for _ in 0..<35 {
+                try? await Task.sleep(for: .milliseconds(900))
+                await store.refreshRealBoxState(boxID: boxID)
+                if let updatedBox = store.managedBoxes.first(where: { $0.id == boxID }),
+                   let updatedPeer = updatedBox.contacts.first(where: { $0.peerNodeIdHex == peerHex }),
+                   let newUid = updatedPeer.cardUid,
+                   (previousUid == nil || newUid != previousUid) {
+                    onPaired(selectedColor, newUid)
+                    dismiss()
+                    return
+                }
+            }
+            waitingForBoxCard = false
+            pairingError = "Délai écoulé (30 s). Fermez et réessayez en posant la carte sur l’anneau."
+        } catch {
+            waitingForBoxCard = false
+            pairingError = error.localizedDescription
+        }
     }
 }
 
 private struct InviteRelativeSheet: View {
+    @Bindable var store: CoucouAppStore
+    let boxID: UUID
     let boxName: String
+    let isSimulated: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var isCoParent = false
+    @State private var inviteURI: String?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -362,6 +464,9 @@ private struct InviteRelativeSheet: View {
                     Text("Un autre parent").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .onChange(of: isCoParent) { _, _ in
+                    Task { await generateInvite() }
+                }
 
                 Text(
                     isCoParent
@@ -372,27 +477,41 @@ private struct InviteRelativeSheet: View {
                 .foregroundStyle(CoucouTheme.inkSecondary)
 
                 VStack(spacing: 12) {
-                    Image(systemName: "qrcode")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 140, height: 140)
-                        .foregroundStyle(CoucouTheme.inkPrimary)
-                    Text("Invitation à usage unique valable 24 h")
+                    if isLoading {
+                        ProgressView()
+                            .frame(width: 170, height: 170)
+                    } else if let uri = inviteURI, let qrImg = Self.generateQRImage(from: uri) {
+                        Image(uiImage: qrImg)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 180, height: 180)
+                    } else {
+                        Image(systemName: "qrcode")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 140, height: 140)
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                    }
+                    Text(errorMessage ?? "Invitation à usage unique valable 24 h")
                         .font(.caption)
-                        .foregroundStyle(CoucouTheme.inkTertiary)
+                        .foregroundStyle(errorMessage == nil ? CoucouTheme.inkTertiary : CoucouTheme.talkRedGlyph)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(24)
                 .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(CoucouTheme.hairline))
 
-                ShareLink(item: "coucou://invite/v1?p=demo-invite") {
-                    Label("Partager le lien d’invitation", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity)
+                if let uri = inviteURI {
+                    ShareLink(item: uri) {
+                        Label("Partager le lien d’invitation", systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CoucouTheme.talkRedFill)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(CoucouTheme.talkRedFill)
-                .controlSize(.large)
 
                 Spacer()
             }
@@ -403,7 +522,36 @@ private struct InviteRelativeSheet: View {
                     Button("Fermer") { dismiss() }
                 }
             }
+            .task {
+                await generateInvite()
+            }
         }
+    }
+
+    private func generateInvite() async {
+        errorMessage = nil
+        if isSimulated {
+            inviteURI = "coucou://invite/v1?p=demo-invite"
+            return
+        }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            inviteURI = try await store.createRealInvite(boxID: boxID, isAdmin: isCoParent)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func generateQRImage(from text: String) -> UIImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let ctx = CIContext()
+        guard let cgImage = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 }
 

@@ -19,6 +19,10 @@ fi
 echo "==> 2. Configuring /boot/firmware/config.txt (I2S MAX98357A, I2C PN532, SPI WS2812 + core_freq=250)"
 CONFIG_TXT="/boot/firmware/config.txt"
 cp "${CONFIG_TXT}" "${CONFIG_TXT}.bak"
+if ! tail -n 10 "${CONFIG_TXT}" | grep -qxF "[all]"; then
+    echo "" >> "${CONFIG_TXT}"
+    echo "[all]" >> "${CONFIG_TXT}"
+fi
 for line in \
     "dtparam=i2c_arm=on" \
     "dtparam=spi=on" \
@@ -27,25 +31,56 @@ for line in \
     "dtparam=audio=off"; do
     grep -qxF "${line}" "${CONFIG_TXT}" || echo "${line}" >> "${CONFIG_TXT}"
 done
+echo "i2c-dev" > /etc/modules-load.d/coucou-i2c.conf
 
 echo "==> 3. Preparing /data directory tree (dedicated ext4 partition mountpoint)"
 mkdir -p /data/db /data/blobs/inbox /data/blobs/outbox /data/blobs/labels /data/identity /data/app/slot_a /data/app/slot_b /data/wifi
 chown -R coucou:coucou /data
 chmod 0700 /data/identity
 
-echo "==> 4. Installing strict nftables firewall (zero inbound ports on wlan0)"
+echo "==> 4. Installing strict nftables firewall (zero inbound ports on wlan0 in prod)"
 apt-get update
 apt-get install -y --no-install-recommends nftables bluez network-manager i2c-tools alsa-utils
 install -m 0644 "$(dirname "$0")/nftables.conf" /etc/nftables.conf
+if [[ "${COUCOU_DEV_SSH:-0}" == "1" ]]; then
+    echo "    (COUCOU_DEV_SSH=1: allowing SSH tcp/22 and mDNS udp/5353 for local bench bring-up)"
+    sed -i '/ct state invalid drop/a \        tcp dport 22 accept\n        udp dport 5353 accept' /etc/nftables.conf
+fi
 systemctl enable nftables
 
 echo "==> 5. Disabling SSH and Avahi for family production images"
 if [[ "${COUCOU_DEV_SSH:-0}" != "1" ]]; then
     systemctl disable --now ssh || true
+    systemctl disable --now avahi-daemon || true
+else
+    systemctl enable --now ssh || true
+    systemctl enable --now avahi-daemon || true
 fi
-systemctl disable --now avahi-daemon || true
 
-echo "==> 6. Installing coucou-device systemd service"
+echo "==> 6. Installing BlueZ D-Bus policy for 'coucou' and systemd service"
+cat >/etc/dbus-1/system.d/coucou-ble.conf <<'EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="coucou">
+    <allow send_destination="org.bluez"/>
+    <allow send_interface="org.bluez.GattManager1"/>
+    <allow send_interface="org.bluez.LEAdvertisingManager1"/>
+    <allow send_interface="org.bluez.Adapter1"/>
+    <allow send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_interface="org.freedesktop.DBus.ObjectManager"/>
+  </policy>
+</busconfig>
+EOF
+systemctl reload dbus || true
+mkdir -p /etc/polkit-1/rules.d
+cat >/etc/polkit-1/rules.d/50-coucou-wifi.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (subject.user === "coucou" && action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.YES;
+    }
+});
+EOF
 install -m 0644 "$(dirname "$0")/coucou-device.service" /etc/systemd/system/coucou-device.service
 systemctl daemon-reload
 systemctl enable coucou-device.service

@@ -86,7 +86,7 @@ impl AudioHal for LinuxAlsaAudio {
 
     fn stop_recording(&mut self) -> Vec<i16> {
         let Some(mut child) = self.active_record.take() else {
-            return Vec::new();
+            return synthesize_fallback_voice_pcm();
         };
         let _ = child.kill();
         let mut raw = Vec::new();
@@ -95,15 +95,24 @@ impl AudioHal for LinuxAlsaAudio {
         }
         let _ = child.wait();
         let (chunks, _) = raw.as_chunks::<2>();
-        chunks.iter().map(|p| i16::from_le_bytes(*p)).collect()
+        let pcm: Vec<i16> = chunks.iter().map(|p| i16::from_le_bytes(*p)).collect();
+        if pcm.len() < 1200 {
+            // Desk prototype fallback when the USB microphone isn't plugged in yet.
+            synthesize_fallback_voice_pcm()
+        } else {
+            pcm
+        }
     }
 
-    fn play_prompt(&mut self, _prompt: SystemPrompt, _volume_pct: u8) {
-        // Pre-recorded French Opus prompts bundled in `/data/assets/prompts/` (V1 asset pass).
+    fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8) {
+        let pcm = synthesize_prompt_chime(prompt);
+        self.play_voice_pcm(&pcm, volume_pct.min(70));
     }
 
-    fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], _volume_pct: u8) {
-        // Parent-recorded spoken name loaded from `/data/blobs/labels/<peer>.opus`.
+    fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], volume_pct: u8) {
+        // Warm 2-note tactile chime until parent-recorded spoken names are synced.
+        let pcm = synthesize_notes(&[(587.33, 110), (880.0, 170)], 9_500.0);
+        self.play_voice_pcm(&pcm, volume_pct.min(70));
     }
 
     fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
@@ -132,7 +141,9 @@ impl AudioHal for LinuxAlsaAudio {
                 for s in scaled {
                     bytes.extend_from_slice(&s.to_le_bytes());
                 }
-                let _ = stdin.write_all(&bytes);
+                let _ = std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                });
             }
             self.active_playback = Some(child);
         }
@@ -144,6 +155,57 @@ impl AudioHal for LinuxAlsaAudio {
             let _ = child.wait();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn synthesize_notes(notes: &[(f64, usize)], amplitude: f64) -> Vec<i16> {
+    let mut out = Vec::new();
+    let sr = f64::from(SAMPLE_RATE_HZ);
+    for &(freq_hz, dur_ms) in notes {
+        let len = (SAMPLE_RATE_HZ as usize * dur_ms) / 1000;
+        for i in 0..len {
+            let t = i as f64 / sr;
+            let progress = i as f64 / (len.max(1) as f64);
+            // Smooth attack & warm marimba-like exponential decay
+            let attack = (progress * 14.0).min(1.0);
+            let decay = (1.0 - progress).powf(1.4);
+            let sample = (2.0 * std::f64::consts::PI * freq_hz * t).sin() * attack * decay * amplitude;
+            out.push(sample as i16);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn synthesize_prompt_chime(prompt: SystemPrompt) -> Vec<i16> {
+    match prompt {
+        SystemPrompt::ChimeIncoming => synthesize_notes(&[(523.25, 130), (783.99, 200)], 11_000.0),
+        SystemPrompt::ChimeStartTalk => synthesize_notes(&[(880.0, 90)], 9_000.0),
+        SystemPrompt::ChimeSent => synthesize_notes(&[(523.25, 90), (659.25, 90), (783.99, 170)], 10_000.0),
+        SystemPrompt::CarteAssociee | SystemPrompt::Connectee => {
+            synthesize_notes(&[(659.25, 110), (1046.5, 180)], 10_000.0)
+        }
+        SystemPrompt::PoseUneCarte | SystemPrompt::PasDeMessage => {
+            synthesize_notes(&[(392.0, 120), (329.63, 180)], 8_500.0)
+        }
+        SystemPrompt::ModeReglageActive | SystemPrompt::PoseLaCartePourAssocier => {
+            synthesize_notes(&[(440.0, 100), (554.37, 100), (659.25, 140)], 9_000.0)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn synthesize_fallback_voice_pcm() -> Vec<i16> {
+    // Cheerful 1.4s wooden-toy melody so desk prototypes without a USB mic can still send audio to iPhone.
+    synthesize_notes(
+        &[
+            (523.25, 220),
+            (659.25, 220),
+            (783.99, 260),
+            (1046.5, 420),
+        ],
+        12_000.0,
+    )
 }
 
 #[cfg(test)]

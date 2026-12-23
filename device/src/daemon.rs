@@ -12,9 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coucou_core::{
     Result,
+    ble::BoxSetupQr,
     crypto::DeviceKind,
-    storage::CoucouStore,
-    transport::{CoucouNode, TransportMode},
+    storage::{CoucouStore, write_file_atomic},
+    transport::{AdminHookEvent, CoucouNode, TransportMode},
 };
 
 use crate::hal::ClockHal;
@@ -95,25 +96,57 @@ impl ClockHal for SystemClockHal {
     }
 }
 
+/// Loads or generates `/data/identity/setup_qr.secret` so the factory underside QR
+/// and the live BlueZ BLE handshake gate always share the exact same 128-bit secret.
+pub fn load_or_create_setup_qr(
+    data_dir: &Path,
+    identity: &coucou_core::crypto::DeviceIdentity,
+) -> Result<BoxSetupQr> {
+    let secret_path = data_dir.join("identity/setup_qr.secret");
+    let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
+    let ble_name = format!("Coucou-{short}");
+
+    let secret: [u8; 16] = if secret_path.exists() {
+        fs::read(&secret_path)?
+            .try_into()
+            .map_err(|_| coucou_core::CoucouError::Storage("corrupt setup_qr.secret".into()))?
+    } else {
+        let fresh = BoxSetupQr::generate(ble_name.clone(), identity);
+        write_file_atomic(&secret_path, &fresh.secret)?;
+        fresh.secret
+    };
+
+    Ok(BoxSetupQr {
+        ble_name,
+        box_x25519_pk: identity.x25519_public_bytes(),
+        secret,
+    })
+}
+
 /// Runs the production Coucou daemon rooted at `data_dir` (e.g., `/data`).
 pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     let serial = read_hardware_serial();
     let (net_store, identity) = CoucouStore::open(data_dir, &serial, None)?;
+    let setup_qr = load_or_create_setup_qr(data_dir, &identity)?;
     let settings = net_store.get_settings()?;
     let purged = net_store.run_retention_janitor(SystemClockHal::default().now_utc_secs())?;
     if purged > 0 {
         println!("coucou-device: retention janitor purged {purged} expired message(s)");
     }
 
+    let (admin_tx, admin_rx) = tokio::sync::mpsc::unbounded_channel::<AdminHookEvent>();
     let net_store = Arc::new(Mutex::new(net_store));
-    let node = CoucouNode::start(
-        TransportMode::Internet,
-        identity.clone(),
-        settings.box_name.clone(),
-        DeviceKind::Box,
-        Arc::clone(&net_store),
-    )
-    .await?;
+    let node = Arc::new(
+        CoucouNode::start_with_admin_hook(
+            TransportMode::Internet,
+            identity.clone(),
+            settings.box_name.clone(),
+            DeviceKind::Box,
+            Arc::clone(&net_store),
+            Some(admin_tx),
+        )
+        .await?,
+    );
 
     // Confirm OTA slot healthy only AFTER SQLite + identity + iroh endpoint bind succeeded!
     let _ = confirm_healthy_boot(app_dir);
@@ -123,9 +156,10 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         &identity.node_id_hex()[..8]
     ));
     println!(
-        "coucou-device: '{}' online (NodeId {}…)",
+        "coucou-device: '{}' online (NodeId {}…, BLE={})",
         settings.box_name,
-        &identity.node_id_hex()[..12]
+        &identity.node_id_hex()[..12],
+        setup_qr.ble_name
     );
 
     // Spawn periodic systemd watchdog + hourly retention janitor
@@ -148,16 +182,28 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     });
 
     #[cfg(target_os = "linux")]
-    run_linux_hardware_loop(data_dir, &serial, identity).await?;
+    run_linux_hardware_loop(
+        data_dir,
+        &serial,
+        identity,
+        setup_qr,
+        Arc::clone(&net_store),
+        Arc::clone(&node),
+        admin_rx,
+    )
+    .await?;
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (setup_qr, admin_rx);
         println!("coucou-device: running headless network-only daemon (Ctrl-C to exit)");
         let _ = tokio::signal::ctrl_c().await;
     }
 
     sd_notify::notify_stopping();
-    node.shutdown().await;
+    if let Ok(owned_node) = Arc::try_unwrap(node) {
+        owned_node.shutdown().await;
+    }
     Ok(())
 }
 
@@ -166,78 +212,198 @@ async fn run_linux_hardware_loop(
     data_dir: &Path,
     serial: &str,
     identity: coucou_core::crypto::DeviceIdentity,
+    setup_qr: BoxSetupQr,
+    net_store: Arc<Mutex<CoucouStore>>,
+    node: Arc<CoucouNode>,
+    mut admin_rx: tokio::sync::mpsc::UnboundedReceiver<AdminHookEvent>,
 ) -> Result<()> {
     use crate::drivers::{
-        audio_alsa::LinuxAlsaAudio, gpio_buttons::LinuxGpioButtons, pn532_i2c::LinuxPn532I2c,
+        audio_alsa::LinuxAlsaAudio,
+        ble_bluez::{BlePeripheralEvent, LinuxBluezBle},
+        gpio_buttons::LinuxGpioButtons,
+        pn532_i2c::LinuxPn532I2c,
         ws2812_spi::LinuxWs2812Spi,
     };
-    use crate::hal::BleHal;
+    use crate::hal::{LedPattern, LedRingHal};
     use crate::state_machine::{BoxEvent, CoucouBoxController};
-
-    struct LinuxBleStub {
-        advertising: bool,
-    }
-    impl BleHal for LinuxBleStub {
-        fn start_advertising(&mut self, _timeout_secs: u64) {
-            self.advertising = true;
-        }
-        fn stop_advertising(&mut self) {
-            self.advertising = false;
-        }
-        fn is_advertising(&self) -> bool {
-            self.advertising
-        }
-    }
 
     let (ctrl_store, _) = CoucouStore::open(data_dir, serial, Some(identity.clone()))?;
     let leds = LinuxWs2812Spi::open()?;
-    let audio = LinuxAlsaAudio::new("default", "plughw:1,0");
-    let ble = LinuxBleStub { advertising: false };
+    let audio = LinuxAlsaAudio::new("plughw:CARD=MAX98357A,DEV=0", "plughw:1,0");
+    let node_for_ble = Arc::clone(&node);
+    let addr_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+        serde_json::to_string(&node_for_ble.addr()).unwrap_or_default()
+    });
+    let (ble, mut ble_events) = LinuxBluezBle::spawn(
+        setup_qr.ble_name.clone(),
+        identity.clone(),
+        setup_qr.secret,
+        net_store,
+        addr_provider,
+    );
     let mut controller =
         CoucouBoxController::new(identity, ctrl_store, leds, audio, ble, SystemClockHal::default())?;
 
     let mut buttons = LinuxGpioButtons::open()?;
-    let mut nfc = LinuxPn532I2c::open().ok();
+    let (nfc_tx, mut nfc_rx) = tokio::sync::mpsc::channel::<Option<String>>(8);
+    match LinuxPn532I2c::open() {
+        Ok(mut reader) => {
+            println!("coucou-device: PN532 NFC reader ready (I2C 0x24, background polling)");
+            std::thread::spawn(move || {
+                loop {
+                    if let Ok(uid_opt) = reader.poll_uid()
+                        && nfc_tx.blocking_send(uid_opt).is_err()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("coucou-device: PN532 NFC unavailable ({e}) — continuing without NFC");
+        }
+    }
     let mut last_uid: Option<String> = None;
+    let mut nfc_miss_streak: u8 = 0;
+    const NFC_REMOVE_MISS_THRESHOLD: u8 = 4; // ~750 ms hysteresis prevents RF flutter through LED ring
+    let mut seen_unread: std::collections::HashSet<uuid::Uuid> = controller
+        .store()
+        .list_unread_inbox(None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.msg_id)
+        .collect();
+    let loop_start = Instant::now();
     let mut tick_count: u64 = 0;
+
+    println!(
+        "coucou-device: hardware loop active (state={:?}, peers={}, nfc_cards={}, unread={})",
+        controller.state(),
+        controller.store().list_active_peers().map(|v| v.len()).unwrap_or(0),
+        controller.store().list_nfc_cards().map(|v| v.len()).unwrap_or(0),
+        seen_unread.len()
+    );
 
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            _ = interval.tick() => {
-                tick_count = tick_count.wrapping_add(1);
-                let now_ms = tick_count * 20;
-
-                // 1. Poll debounced arcade buttons every 20 ms
-                let (red_edge, green_edge) = buttons.poll(now_ms);
-                if let Some(pressed) = red_edge {
-                    let _ = controller.handle(if pressed { BoxEvent::RedPressed } else { BoxEvent::RedReleased });
+            Some(ble_ev) = ble_events.recv() => {
+                match ble_ev {
+                    BlePeripheralEvent::AdminEnrolled { admin_name, box_name } => {
+                        println!("  [BLE] Admin '{admin_name}' enrolled for '{box_name}'");
+                    }
+                    BlePeripheralEvent::SetupFinished => {
+                        println!("  [BLE] Setup finished -> switching box to IdleOnline");
+                        controller.finish_ble_onboarding();
+                    }
                 }
-                if let Some(pressed) = green_edge {
-                    let _ = controller.handle(if pressed { BoxEvent::GreenPressed } else { BoxEvent::GreenReleased });
+            }
+            Some(admin_ev) = admin_rx.recv() => {
+                match admin_ev {
+                    AdminHookEvent::StartNfcPairing { peer_node_id, color } => {
+                        println!("  [ADMIN] Starting 30s NFC card pairing (color={})", color.id());
+                        let _ = controller.handle(BoxEvent::AdminStartNfcPairing { peer_node_id, color });
+                    }
+                    AdminHookEvent::CancelNfcPairing => {
+                        println!("  [ADMIN] Cancelled NFC card pairing");
+                        let _ = controller.handle(BoxEvent::AdminCancelNfcPairing);
+                    }
+                    AdminHookEvent::PreviewLedColor(color) => {
+                        println!("  [ADMIN] Live LED preview: {}", color.id());
+                        controller.leds_mut().show(LedPattern::CardSelected { color }, 35);
+                    }
                 }
-
-                // 2. Poll PN532 I2C NFC reader every 200 ms
-                if tick_count % 10 == 0
-                    && let Some(reader) = nfc.as_mut()
-                {
-                    match reader.poll_uid() {
-                        Ok(Some(uid)) => {
-                            last_uid = Some(uid.clone());
-                            let _ = controller.handle(BoxEvent::NfcCardPresent { uid });
+            }
+            Some(uid_opt) = nfc_rx.recv() => {
+                match uid_opt {
+                    Some(uid) => {
+                        nfc_miss_streak = 0;
+                        let is_new_tap = last_uid.as_deref() != Some(uid.as_str());
+                        if is_new_tap {
+                            match controller.store().resolve_nfc_card(&uid) {
+                                Ok(Some(peer)) => {
+                                    println!("  [NFC] Card placed: {uid} -> {} ({})", peer.display_name, peer.color.id());
+                                }
+                                _ => {
+                                    println!("  [NFC] Unassigned card placed: {uid} (use --assign-nfc {uid} to bind it)");
+                                }
+                            }
                         }
-                        Ok(None) => {
-                            if last_uid.take().is_some() {
+                        last_uid = Some(uid.clone());
+                        if let Ok(actions) = controller.handle(BoxEvent::NfcCardPresent { uid }) {
+                            for a in actions {
+                                println!("  [ACT] {a:?}");
+                            }
+                        }
+                    }
+                    None => {
+                        if last_uid.is_some() {
+                            nfc_miss_streak = nfc_miss_streak.saturating_add(1);
+                            if nfc_miss_streak >= NFC_REMOVE_MISS_THRESHOLD
+                                && let Some(old_uid) = last_uid.take()
+                            {
+                                nfc_miss_streak = 0;
+                                println!("  [NFC] Card removed: {old_uid} (20s grace)");
                                 let _ = controller.handle(BoxEvent::NfcCardRemoved);
                             }
                         }
-                        Err(_) => {}
+                    }
+                }
+            }
+            _ = interval.tick() => {
+                tick_count = tick_count.wrapping_add(1);
+                let now_ms = loop_start.elapsed().as_millis() as u64;
+
+                // 1. Poll debounced arcade buttons every 20 ms (real monotonic ms, never blocked by I2C!)
+                let (red_edge, green_edge) = buttons.poll(now_ms);
+                if let Some(pressed) = red_edge {
+                    println!("  [BTN] Red (Parler): {}", if pressed { "PRESSED" } else { "RELEASED" });
+                    if let Ok(actions) = controller.handle(if pressed { BoxEvent::RedPressed } else { BoxEvent::RedReleased }) {
+                        for a in actions {
+                            println!("  [ACT] {a:?}");
+                        }
+                    }
+                }
+                if let Some(pressed) = green_edge {
+                    println!("  [BTN] Green (Écouter): {}", if pressed { "PRESSED" } else { "RELEASED" });
+                    if let Ok(actions) = controller.handle(if pressed { BoxEvent::GreenPressed } else { BoxEvent::GreenReleased }) {
+                        for a in actions {
+                            println!("  [ACT] {a:?}");
+                        }
                     }
                 }
 
-                // 3. Advance state machine timers every 200 ms
-                if tick_count % 10 == 0 {
+                // 2. Detect newly arrived E2EE voice messages every 400 ms -> chime + LED comet!
+                if tick_count % 20 == 0
+                    && let Ok(unread_msgs) = controller.store().list_unread_inbox(None)
+                {
+                    for msg in unread_msgs {
+                        if seen_unread.insert(msg.msg_id) {
+                            let color = controller
+                                .store()
+                                .get_peer(&msg.peer_node_id)
+                                .ok()
+                                .flatten()
+                                .map(|p| p.color)
+                                .unwrap_or(coucou_core::protocol::ContactColor::Prairie);
+                            println!(
+                                "  [INBOX] New E2EE voice {} from {}… (color={})",
+                                msg.msg_id,
+                                &hex::encode(msg.peer_node_id)[..12],
+                                color.id()
+                            );
+                            let _ = controller.handle(BoxEvent::IncomingVoiceArrived {
+                                sender_id: msg.peer_node_id,
+                                color,
+                            });
+                        }
+                    }
+                }
+
+                // 3. Advance state machine timers & smooth circular LED animations every 100 ms
+                if tick_count % 5 == 0 {
                     let _ = controller.handle(BoxEvent::Tick);
                 }
             }

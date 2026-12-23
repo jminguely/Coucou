@@ -40,14 +40,14 @@ HAS_IOS_DEV=0
 
 if [[ -d "${SYSROOT}/lib/rustlib/aarch64-apple-ios-sim" ]]; then
     echo "==> 3a. Building coucou-ffi for iOS Simulator (aarch64-apple-ios-sim)"
-    cargo build -p coucou-ffi --lib --release --target aarch64-apple-ios-sim
+    IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p coucou-ffi --lib --release --target aarch64-apple-ios-sim
     XC_ARGS+=(-library "${ROOT_DIR}/target/aarch64-apple-ios-sim/release/libcoucou_ffi.a" -headers "${HEADERS_DIR}")
     HAS_IOS_SIM=1
 fi
 
 if [[ -d "${SYSROOT}/lib/rustlib/aarch64-apple-ios" ]]; then
     echo "==> 3b. Building coucou-ffi for iOS Device (aarch64-apple-ios)"
-    cargo build -p coucou-ffi --lib --release --target aarch64-apple-ios
+    IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p coucou-ffi --lib --release --target aarch64-apple-ios
     XC_ARGS+=(-library "${ROOT_DIR}/target/aarch64-apple-ios/release/libcoucou_ffi.a" -headers "${HEADERS_DIR}")
     HAS_IOS_DEV=1
 fi

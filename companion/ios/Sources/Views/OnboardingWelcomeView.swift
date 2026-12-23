@@ -141,22 +141,63 @@ struct OnboardingWelcomeView: View {
     }
 }
 
-private struct JoinInviteSheet: View {
+struct JoinInviteSheet: View {
     @Bindable var store: CoucouAppStore
     let relativeName: String
     @Environment(\.dismiss) private var dismiss
     @State private var inviteLink = ""
+    @State private var showCameraScanner = false
+    @State private var isPairing = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 Text("Rejoindre une famille")
                     .font(.title2.bold())
                     .fontDesign(.rounded)
-                Text("Scannez le QR code affiché sur le téléphone du parent ou collez le lien d’invitation reçu.")
+                Text("Scannez le QR code d’invitation ou collez le lien tout-en-un généré par la boîte Coucou.")
                     .foregroundStyle(CoucouTheme.inkSecondary)
 
-                TextField("coucou://invite/v1?p=…", text: $inviteLink)
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        showCameraScanner = true
+                    } label: {
+                        Label("Scanner QR", systemImage: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(CoucouTheme.bleBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            inviteLink = clip
+                            errorMessage = nil
+                        }
+                    } label: {
+                        Label("Coller le lien", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                TextField("coucou://invite/v1?p=…&addr=…", text: $inviteLink)
+                    .font(.caption.monospaced())
                     .padding(14)
                     .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
@@ -164,17 +205,20 @@ private struct JoinInviteSheet: View {
                 Spacer()
 
                 Button {
-                    store.completeJoinAsRelative(relativeName: relativeName, inviterBoxName: "Boîte de Léo")
-                    dismiss()
+                    Task { await acceptInvite() }
                 } label: {
-                    Text("Accepter l’invitation")
-                        .font(.headline)
-                        .fontDesign(.rounded)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    HStack {
+                        if isPairing { ProgressView().tint(.white) }
+                        Text(isPairing ? "Connexion P2P sécurisée…" : "Accepter l’invitation")
+                            .font(.headline)
+                            .fontDesign(.rounded)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .disabled(inviteLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
             }
             .padding(24)
             .background(CoucouTheme.canvas.ignoresSafeArea())
@@ -183,6 +227,28 @@ private struct JoinInviteSheet: View {
                     Button("Fermer") { dismiss() }
                 }
             }
+            .sheet(isPresented: $showCameraScanner) {
+                QRCodeScannerSheet(
+                    title: "QR d’invitation",
+                    subtitle: "Scannez le QR code d’invitation.",
+                    expectedPrefix: "coucou://invite/v1?"
+                ) { scanned in
+                    inviteLink = scanned
+                    errorMessage = nil
+                }
+            }
+        }
+    }
+
+    private func acceptInvite() async {
+        errorMessage = nil
+        isPairing = true
+        defer { isPairing = false }
+        do {
+            try await store.acceptRealInviteURI(relativeName: relativeName, rawInviteURI: inviteLink)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

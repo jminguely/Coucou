@@ -21,6 +21,7 @@ public struct VoiceMessageItem: Identifiable, Sendable {
 public struct FamilyContactItem: Identifiable, Sendable {
     public let id: UUID
     public var peerNodeIdHex: String?
+    public var irohAddrJson: String?
     public var name: String
     public var isBox: Bool
     public var color: CoucouContactColor
@@ -61,8 +62,453 @@ public final class CoucouAppStore {
     public var hasCompletedOnboarding: Bool = false
     public var managedBoxes: [ManagedCoucouBox] = []
     public var conversations: [FamilyContactItem] = []
+    public var lastSyncError: String?
 
-    public init() {}
+    /// Live Rust `CoucouCompanionClient` (`iroh` 1.7 + SQLite WAL + E2EE).
+    private var rustClient: CoucouCompanionClient?
+    private let defaults = UserDefaults.standard
+    private let peerAddrsKey = "coucou.peerIrohAddrs.v1"
+    private let userNameKey = "coucou.userFirstName.v1"
+    private let deletedPeersKey = "coucou.deletedPeerNodeIds.v1"
+
+    public init() {
+        restorePersistedProfileIfAny()
+    }
+
+    private var dataDirectoryPath: String {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("Coucou", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.path
+    }
+
+    private func loadPeerAddrMap() -> [String: String] {
+        (defaults.dictionary(forKey: peerAddrsKey) as? [String: String]) ?? [:]
+    }
+
+    private func savePeerAddr(nodeIdHex: String, addrJson: String) {
+        var map = loadPeerAddrMap()
+        map[nodeIdHex] = addrJson
+        defaults.set(map, forKey: peerAddrsKey)
+    }
+
+    private func removePeerAddr(nodeIdHex: String) {
+        var map = loadPeerAddrMap()
+        map.removeValue(forKey: nodeIdHex)
+        defaults.set(map, forKey: peerAddrsKey)
+    }
+
+    private func loadDeletedPeerIds() -> Set<String> {
+        Set(defaults.stringArray(forKey: deletedPeersKey) ?? [])
+    }
+
+    private func markPeerDeleted(_ nodeIdHex: String) {
+        var set = loadDeletedPeerIds()
+        set.insert(nodeIdHex)
+        defaults.set(Array(set), forKey: deletedPeersKey)
+    }
+
+    private func unmarkPeerDeleted(_ nodeIdHex: String) {
+        var set = loadDeletedPeerIds()
+        set.remove(nodeIdHex)
+        defaults.set(Array(set), forKey: deletedPeersKey)
+    }
+
+    /// Restores a previously onboarded real iPhone Rust client from Application Support.
+    private func restorePersistedProfileIfAny() {
+        guard let savedName = defaults.string(forKey: userNameKey), !savedName.isEmpty else { return }
+        userFirstName = savedName
+        let dir = dataDirectoryPath
+        Task.detached { [savedName, dir] in
+            if let client = try? CoucouCompanionClient(dataDir: dir, displayName: savedName, localOnly: false) {
+                let peers = (try? client.listPeers()) ?? []
+                await MainActor.run {
+                    self.rustClient = client
+                    if !peers.isEmpty {
+                        self.hasCompletedOnboarding = true
+                        self.rebuildConversationsFromRust(client: client, peers: peers)
+                    }
+                }
+            }
+        }
+    }
+
+    public func prepareClient(displayName: String) async throws -> CoucouCompanionClient {
+        try await ensureRustClient(displayName: displayName)
+    }
+
+    /// Registers a real Raspberry Pi 3B box enrolled over encrypted CoreBluetooth BLE GATT.
+    public func registerBleEnrolledBox(
+        ownerName: String,
+        enrolled: FfiBleEnrolledBox,
+        wifiSsid: String
+    ) async -> UUID {
+        userFirstName = ownerName
+        defaults.set(ownerName, forKey: userNameKey)
+        unmarkPeerDeleted(enrolled.peer.nodeIdHex)
+        if !enrolled.boxIrohAddrJson.isEmpty {
+            savePeerAddr(nodeIdHex: enrolled.peer.nodeIdHex, addrJson: enrolled.boxIrohAddrJson)
+        }
+
+        if let client = rustClient {
+            let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+            rebuildConversationsFromRust(client: client, peers: peers)
+        }
+
+        let convID = conversations.first(where: { $0.peerNodeIdHex == enrolled.peer.nodeIdHex })?.id ?? UUID()
+        if let idx = managedBoxes.firstIndex(where: { $0.id == convID || $0.myPeerNodeIdHex == enrolled.peer.nodeIdHex }) {
+            managedBoxes[idx].name = enrolled.peer.displayName
+            managedBoxes[idx].wifiSsid = wifiSsid
+            managedBoxes[idx].isOnline = true
+        } else {
+            managedBoxes.append(
+                ManagedCoucouBox(
+                    id: convID,
+                    name: enrolled.peer.displayName,
+                    wifiSsid: wifiSsid,
+                    isOnline: true,
+                    maxVolumePct: 75,
+                    quietStartHour: 20,
+                    quietStartMinute: 0,
+                    quietEndHour: 7,
+                    quietEndMinute: 30,
+                    isQuietActive: false,
+                    simPort: nil,
+                    myPeerNodeIdHex: enrolled.peer.nodeIdHex,
+                    contacts: []
+                )
+            )
+        }
+        hasCompletedOnboarding = true
+        await refreshRealBoxState(boxID: convID)
+        return convID
+    }
+
+    private func boxIrohAddr(for boxID: UUID) -> String? {
+        guard let box = managedBoxes.first(where: { $0.id == boxID }) else { return nil }
+        let map = loadPeerAddrMap()
+        if let peerHex = box.myPeerNodeIdHex, let addr = map[peerHex], !addr.isEmpty {
+            return addr
+        }
+        if let conv = conversations.first(where: { $0.id == boxID }),
+           let addr = conv.irohAddrJson, !addr.isEmpty {
+            return addr
+        }
+        return nil
+    }
+
+    /// Fetches live settings, contacts, and NFC card assignments from a real Pi 3B over `iroh`.
+    public func refreshRealBoxState(boxID: UUID) async {
+        guard let client = rustClient,
+              let addrJson = boxIrohAddr(for: boxID),
+              let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }) else {
+            return
+        }
+        do {
+            let state = try await Task.detached {
+                try client.adminGetBoxState(boxIrohAddrJson: addrJson)
+            }.value
+            managedBoxes[bIdx].name = state.boxName
+            managedBoxes[bIdx].maxVolumePct = Double(state.maxVolumePct)
+            managedBoxes[bIdx].quietStartHour = Int(state.quietStartMin) / 60
+            managedBoxes[bIdx].quietStartMinute = Int(state.quietStartMin) % 60
+            managedBoxes[bIdx].quietEndHour = Int(state.quietEndMin) / 60
+            managedBoxes[bIdx].quietEndMinute = Int(state.quietEndMin) % 60
+            managedBoxes[bIdx].isOnline = true
+            managedBoxes[bIdx].contacts = state.contacts.map { c in
+                let existing = managedBoxes[bIdx].contacts.first(where: { $0.peerNodeIdHex == c.nodeIdHex })
+                return FamilyContactItem(
+                    id: existing?.id ?? UUID(),
+                    peerNodeIdHex: c.nodeIdHex,
+                    irohAddrJson: nil,
+                    name: c.displayName,
+                    isBox: false,
+                    color: Self.swiftColor(from: c.color),
+                    isOnline: true,
+                    hasNfcCard: c.cardUid != nil,
+                    cardUid: c.cardUid,
+                    hasSpokenName: c.hasSpokenName,
+                    isAdmin: c.role == .admin,
+                    simPort: nil,
+                    myPeerNodeIdHex: managedBoxes[bIdx].myPeerNodeIdHex,
+                    messages: existing?.messages ?? []
+                )
+            }
+            if let cIdx = conversations.firstIndex(where: { $0.id == boxID }) {
+                conversations[cIdx].name = state.boxName
+                conversations[cIdx].isOnline = true
+            }
+            lastSyncError = nil
+        } catch {
+            lastSyncError = "Impossible de joindre la boîte : \(error.localizedDescription)"
+        }
+    }
+
+    public func saveRealBoxSettings(boxID: UUID) async {
+        guard let client = rustClient,
+              let addrJson = boxIrohAddr(for: boxID),
+              let box = managedBoxes.first(where: { $0.id == boxID }) else {
+            return
+        }
+        let name = box.name
+        let vol = UInt8(clamping: Int(box.maxVolumePct))
+        let qStart = UInt16(box.quietStartHour * 60 + box.quietStartMinute)
+        let qEnd = UInt16(box.quietEndHour * 60 + box.quietEndMinute)
+        _ = try? await Task.detached {
+            try client.adminSetSettings(
+                boxIrohAddrJson: addrJson,
+                boxName: name,
+                maxVolumePct: vol,
+                quietStartMin: qStart,
+                quietEndMin: qEnd
+            )
+        }.value
+    }
+
+    public func previewRealBoxLed(boxID: UUID, color: CoucouContactColor) async {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else { return }
+        let ffiColor = Self.ffiColor(from: color)
+        _ = try? await Task.detached {
+            try client.adminPreviewLed(boxIrohAddrJson: addrJson, color: ffiColor)
+        }.value
+    }
+
+    public func updateContactAndStartRealNfcPairing(
+        boxID: UUID,
+        peerNodeIdHex: String,
+        displayName: String,
+        color: CoucouContactColor,
+        spokenPcm: [Int16]
+    ) async throws {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
+        }
+        let ffiColor = Self.ffiColor(from: color)
+        try await Task.detached {
+            try client.adminUpdateContact(
+                boxIrohAddrJson: addrJson,
+                peerNodeIdHex: peerNodeIdHex,
+                displayName: displayName,
+                color: ffiColor,
+                spokenPcmI16: spokenPcm
+            )
+            try client.adminStartNfcPairing(
+                boxIrohAddrJson: addrJson,
+                peerNodeIdHex: peerNodeIdHex
+            )
+        }.value
+    }
+
+    public func cancelRealNfcPairing(boxID: UUID) async {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else { return }
+        _ = try? await Task.detached {
+            try client.adminCancelNfcPairing(boxIrohAddrJson: addrJson)
+        }.value
+    }
+
+    public func createRealInvite(boxID: UUID, isAdmin: Bool) async throws -> String {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 3, userInfo: [NSLocalizedDescriptionKey: "Boîte non joignable."])
+        }
+        let role: FfiPeerRole = isAdmin ? .admin : .contact
+        return try await Task.detached {
+            try client.adminCreateInvite(boxIrohAddrJson: addrJson, role: role)
+        }.value
+    }
+
+    /// Completely wipes local iPhone app data (SQLite, keys, sent audio, defaults) for a clean zero-terminal test run.
+    public func resetAllLocalData() {
+        rustClient = nil
+        conversations = []
+        managedBoxes = []
+        userFirstName = ""
+        lastSyncError = nil
+        hasCompletedOnboarding = false
+        defaults.removeObject(forKey: peerAddrsKey)
+        defaults.removeObject(forKey: userNameKey)
+        defaults.removeObject(forKey: deletedPeersKey)
+        let dir = URL(fileURLWithPath: dataDirectoryPath, isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func ensureRustClient(displayName: String) async throws -> CoucouCompanionClient {
+        if let existing = rustClient {
+            return existing
+        }
+        let dir = dataDirectoryPath
+        let client = try await Task.detached {
+            try CoucouCompanionClient(dataDir: dir, displayName: displayName, localOnly: false)
+        }.value
+        rustClient = client
+        defaults.set(displayName, forKey: userNameKey)
+        return client
+    }
+
+    /// Parses `coucou://invite/v1?p=...&addr=<url_safe_b64>` and completes a REAL `iroh` QUIC
+    /// cryptographic invite handshake directly with the Raspberry Pi 3B!
+    public func acceptRealInviteURI(relativeName: String, rawInviteURI: String) async throws {
+        lastSyncError = nil
+        let trimmed = rawInviteURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedAddr = Self.extractAddrJson(fromInviteURI: trimmed) else {
+            throw NSError(
+                domain: "Coucou",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Lien d’invitation incomplet (adresse réseau &addr= manquante). Générez-le avec la commande `invite` sur le Raspberry Pi."]
+            )
+        }
+
+        userFirstName = relativeName
+        let client = try await ensureRustClient(displayName: relativeName)
+
+        let assignedRole = try await Task.detached {
+            try client.acceptInviteUri(
+                inviterIrohAddrJson: parsedAddr.addrJson,
+                inviteUri: trimmed,
+                color: .prairie
+            )
+        }.value
+
+        savePeerAddr(nodeIdHex: parsedAddr.nodeIdHex, addrJson: parsedAddr.addrJson)
+        unmarkPeerDeleted(parsedAddr.nodeIdHex)
+        let peers = try await Task.detached { try client.listPeers() }.value
+        rebuildConversationsFromRust(client: client, peers: peers)
+
+        if assignedRole == .admin {
+            if let boxPeer = peers.first(where: { $0.nodeIdHex == parsedAddr.nodeIdHex }),
+               !managedBoxes.contains(where: { $0.myPeerNodeIdHex == boxPeer.nodeIdHex || $0.name == boxPeer.displayName }) {
+                managedBoxes.append(
+                    ManagedCoucouBox(
+                        id: conversations.first(where: { $0.peerNodeIdHex == boxPeer.nodeIdHex })?.id ?? UUID(),
+                        name: boxPeer.displayName,
+                        wifiSsid: "Wi-Fi 2,4 GHz",
+                        isOnline: true,
+                        maxVolumePct: 75,
+                        quietStartHour: 20,
+                        quietStartMinute: 0,
+                        quietEndHour: 7,
+                        quietEndMinute: 30,
+                        isQuietActive: false,
+                        simPort: nil,
+                        myPeerNodeIdHex: boxPeer.nodeIdHex,
+                        contacts: []
+                    )
+                )
+            }
+        }
+        hasCompletedOnboarding = true
+    }
+
+    private func rebuildConversationsFromRust(client: CoucouCompanionClient, peers: [FfiPeerSummary]) {
+        let addrMap = loadPeerAddrMap()
+        let deleted = loadDeletedPeerIds()
+        var updated: [FamilyContactItem] = []
+
+        for peer in peers where !deleted.contains(peer.nodeIdHex) {
+            let existing = conversations.first(where: { $0.peerNodeIdHex == peer.nodeIdHex })
+            let ffiMsgs = (try? client.listMessages(peerNodeIdHex: peer.nodeIdHex)) ?? []
+            let msgs: [VoiceMessageItem] = ffiMsgs.map { m in
+                let uid = UUID(uuidString: m.msgId) ?? UUID()
+                let prevPcm = existing?.messages.first(where: { $0.id == uid })?.pcmSamples ?? []
+                let pcm: [Int16]
+                if m.isIncoming {
+                    pcm = (try? client.readMessagePcm(msgId: m.msgId)) ?? prevPcm
+                } else {
+                    pcm = prevPcm.isEmpty ? Self.loadSentAudio(msgId: m.msgId) : prevPcm
+                }
+                let wave: [CGFloat]
+                if !m.waveformPeaks.isEmpty {
+                    wave = m.waveformPeaks.map { max(0.18, CGFloat($0) / 255.0) }
+                } else if !pcm.isEmpty {
+                    wave = IOSVoiceAudioEngine.extractWaveform(from: pcm)
+                } else {
+                    wave = Self.sampleWaveform(seed: Int(m.durationMs))
+                }
+                let state: MessageDeliveryState = switch m.state {
+                case "Played": .played
+                case "Received": .received
+                default: .queued
+                }
+                return VoiceMessageItem(
+                    id: uid,
+                    isIncoming: m.isIncoming,
+                    durationSeconds: max(1, Int(m.durationMs) / 1000),
+                    createdAt: Date(timeIntervalSince1970: TimeInterval(m.createdAtUtc)),
+                    waveform: wave,
+                    pcmSamples: pcm,
+                    deliveryState: state,
+                    isUnread: m.isIncoming && m.playedAtUtc == nil
+                )
+            }
+
+            updated.append(
+                FamilyContactItem(
+                    id: existing?.id ?? UUID(),
+                    peerNodeIdHex: peer.nodeIdHex,
+                    irohAddrJson: addrMap[peer.nodeIdHex] ?? existing?.irohAddrJson,
+                    name: peer.displayName,
+                    isBox: peer.deviceKind == .box,
+                    color: Self.swiftColor(from: peer.color),
+                    isOnline: true,
+                    hasNfcCard: true,
+                    cardUid: nil,
+                    hasSpokenName: true,
+                    isAdmin: peer.role == .admin,
+                    simPort: nil,
+                    myPeerNodeIdHex: client.nodeIdHex(),
+                    messages: msgs
+                )
+            )
+        }
+        conversations = updated
+        // Keep managedBoxes in sync on relaunch for paired boxes not deleted by the user.
+        for item in updated where item.isBox {
+            if !managedBoxes.contains(where: { $0.id == item.id || $0.myPeerNodeIdHex == item.peerNodeIdHex }) {
+                managedBoxes.append(
+                    ManagedCoucouBox(
+                        id: item.id,
+                        name: item.name,
+                        wifiSsid: "Wi-Fi 2,4 GHz",
+                        isOnline: item.isOnline,
+                        maxVolumePct: 75,
+                        quietStartHour: 20,
+                        quietStartMinute: 0,
+                        quietEndHour: 7,
+                        quietEndMinute: 30,
+                        isQuietActive: false,
+                        simPort: nil,
+                        myPeerNodeIdHex: item.peerNodeIdHex,
+                        contacts: []
+                    )
+                )
+            }
+        }
+    }
+
+    /// Removes a box (and its paired conversation) locally on the iPhone — ideal after testing or unpairing.
+    public func removeBox(boxID: UUID) {
+        if let box = managedBoxes.first(where: { $0.id == boxID }) {
+            if let peerHex = box.myPeerNodeIdHex {
+                markPeerDeleted(peerHex)
+                removePeerAddr(nodeIdHex: peerHex)
+                conversations.removeAll { $0.peerNodeIdHex == peerHex }
+            }
+            conversations.removeAll { $0.id == boxID }
+        }
+        managedBoxes.removeAll { $0.id == boxID }
+    }
+
+    /// Removes a conversation (and its matching box entry if it was a managed box).
+    public func removeConversation(contactID: UUID) {
+        if let contact = conversations.first(where: { $0.id == contactID }) {
+            if let peerHex = contact.peerNodeIdHex {
+                markPeerDeleted(peerHex)
+                removePeerAddr(nodeIdHex: peerHex)
+                managedBoxes.removeAll { $0.myPeerNodeIdHex == peerHex }
+            }
+            managedBoxes.removeAll { $0.id == contactID }
+        }
+        conversations.removeAll { $0.id == contactID }
+    }
 
     /// Completes initial box setup (wired to live `CoucouSimulator.app` when `simPort` is provided).
     public func completeBoxSetup(
@@ -93,6 +539,7 @@ public final class CoucouAppStore {
         let boxContact = FamilyContactItem(
             id: boxID,
             peerNodeIdHex: nil,
+            irohAddrJson: nil,
             name: boxName,
             isBox: true,
             color: .ciel,
@@ -109,6 +556,7 @@ public final class CoucouAppStore {
         let selfContact = FamilyContactItem(
             id: UUID(),
             peerNodeIdHex: myPeerNodeIdHex,
+            irohAddrJson: nil,
             name: ownerName,
             isBox: false,
             color: .prairie,
@@ -144,7 +592,7 @@ public final class CoucouAppStore {
 
         #if DEBUG && targetEnvironment(simulator)
         if simPort != nil {
-            Task { await syncSimulatedBoxes() }
+            Task { await syncAll() }
         }
         #endif
     }
@@ -156,6 +604,7 @@ public final class CoucouAppStore {
             FamilyContactItem(
                 id: UUID(),
                 peerNodeIdHex: nil,
+                irohAddrJson: nil,
                 name: inviterBoxName,
                 isBox: true,
                 color: .prairie,
@@ -166,18 +615,7 @@ public final class CoucouAppStore {
                 isAdmin: false,
                 simPort: nil,
                 myPeerNodeIdHex: nil,
-                messages: [
-                    VoiceMessageItem(
-                        id: UUID(),
-                        isIncoming: true,
-                        durationSeconds: 7,
-                        createdAt: Date().addingTimeInterval(-180),
-                        waveform: Self.sampleWaveform(seed: 3),
-                        pcmSamples: [],
-                        deliveryState: .received,
-                        isUnread: true
-                    ),
-                ]
+                messages: []
             ),
         ]
         hasCompletedOnboarding = true
@@ -185,10 +623,51 @@ public final class CoucouAppStore {
 
     public func sendVoiceMessage(to contactID: UUID, durationSeconds: Int, pcmSamples: [Int16] = []) {
         guard let idx = conversations.firstIndex(where: { $0.id == contactID }) else { return }
-        let isOnline = conversations[idx].isOnline
+        let contact = conversations[idx]
         let waveform = pcmSamples.isEmpty
-            ? Self.sampleWaveform(seed: durationSeconds + conversations[idx].messages.count)
+            ? Self.sampleWaveform(seed: durationSeconds + contact.messages.count)
             : IOSVoiceAudioEngine.extractWaveform(from: pcmSamples)
+
+        // 1. Real Rust `iroh` P2P delivery (physical iPhone <-> Raspberry Pi 3B!)
+        if let client = rustClient, let peerHex = contact.peerNodeIdHex {
+            let pcmToSend = pcmSamples.isEmpty ? Self.fallbackTonePCM(seconds: durationSeconds) : pcmSamples
+            let durationMs = UInt32(max(1, durationSeconds) * 1000)
+            let addrJson = contact.irohAddrJson
+            let optimisticID = UUID()
+            conversations[idx].messages.append(
+                VoiceMessageItem(
+                    id: optimisticID,
+                    isIncoming: false,
+                    durationSeconds: max(1, durationSeconds),
+                    createdAt: Date(),
+                    waveform: waveform,
+                    pcmSamples: pcmToSend,
+                    deliveryState: .queued,
+                    isUnread: false
+                )
+            )
+            Task {
+                do {
+                    let sentMsgId = try await Task.detached {
+                        try client.sendVoicePcm(
+                            peerIrohAddrJson: addrJson,
+                            peerNodeIdHex: peerHex,
+                            pcmI16: pcmToSend,
+                            durationMs: durationMs
+                        )
+                    }.value
+                    Self.saveSentAudio(msgId: sentMsgId, pcm: pcmToSend)
+                    let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+                    self.lastSyncError = nil
+                    self.rebuildConversationsFromRust(client: client, peers: peers)
+                } catch {
+                    self.lastSyncError = "Envoi différé : \(error.localizedDescription)"
+                }
+            }
+            return
+        }
+
+        // 2. Simulator HTTP bridge fallback
         let msg = VoiceMessageItem(
             id: UUID(),
             isIncoming: false,
@@ -196,14 +675,13 @@ public final class CoucouAppStore {
             createdAt: Date(),
             waveform: waveform,
             pcmSamples: pcmSamples,
-            deliveryState: isOnline ? .received : .queued,
+            deliveryState: contact.isOnline ? .received : .queued,
             isUnread: false
         )
         conversations[idx].messages.append(msg)
 
         #if DEBUG && targetEnvironment(simulator)
-        if let port = conversations[idx].simPort,
-           let myPeer = conversations[idx].myPeerNodeIdHex {
+        if let port = contact.simPort, let myPeer = contact.myPeerNodeIdHex {
             let pcmB64 = IOSVoiceAudioEngine.encodePCMBase64(pcmSamples)
             Task {
                 try? await SimBoxBridgeClient.sendVoice(
@@ -239,8 +717,33 @@ public final class CoucouAppStore {
         }
     }
 
-    /// Synchronizes live contacts, NFC card status, online state, and queued voice messages
-    /// from `CoucouSimulator.app` when running in iOS Simulator.
+    /// Synchronizes both real `iroh` peers (pulling queued voice messages from Pi 3B)
+    /// and Simulator boxes when running on macOS Simulator.
+    public func syncAll() async {
+        // 1. Real Rust `iroh` pull from every paired box
+        if let client = rustClient {
+            let addrMap = loadPeerAddrMap()
+            let deleted = loadDeletedPeerIds()
+            let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+            for peer in peers where !deleted.contains(peer.nodeIdHex) {
+                if let addrJson = addrMap[peer.nodeIdHex] {
+                    do {
+                        _ = try await Task.detached {
+                            try client.pullFromBox(boxIrohAddrJson: addrJson)
+                        }.value
+                        lastSyncError = nil
+                    } catch {
+                        lastSyncError = "Boîte temporairement injoignable (\(peer.displayName))."
+                    }
+                }
+            }
+            rebuildConversationsFromRust(client: client, peers: peers)
+        }
+
+        // 2. Simulator HTTP bridge sync
+        await syncSimulatedBoxes()
+    }
+
     public func syncSimulatedBoxes() async {
         #if DEBUG && targetEnvironment(simulator)
         for bIdx in managedBoxes.indices {
@@ -256,6 +759,7 @@ public final class CoucouAppStore {
                     return FamilyContactItem(
                         id: existing?.id ?? UUID(),
                         peerNodeIdHex: peer.node_id_hex,
+                        irohAddrJson: nil,
                         name: peer.display_name,
                         isBox: false,
                         color: CoucouContactColor(rawValue: peer.color) ?? .ciel,
@@ -301,6 +805,97 @@ public final class CoucouAppStore {
             }
         }
         #endif
+    }
+
+    // MARK: - Helpers
+
+    private static func extractAddrJson(fromInviteURI uri: String) -> (addrJson: String, nodeIdHex: String)? {
+        guard let comps = URLComponents(string: uri),
+              let addrB64 = comps.queryItems?.first(where: { $0.name == "addr" })?.value else {
+            return nil
+        }
+        // URL-safe base64 without padding -> standard base64
+        var std = addrB64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while std.count % 4 != 0 { std.append("=") }
+        guard let data = Data(base64Encoded: std),
+              let addrJson = String(data: data, encoding: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let nodeIdHex = obj["id"] as? String else {
+            return nil
+        }
+        return (addrJson, nodeIdHex)
+    }
+
+    private static func swiftColor(from c: FfiContactColor) -> CoucouContactColor {
+        switch c {
+        case .coquelicot: .coquelicot
+        case .mandarine: .mandarine
+        case .tournesol: .tournesol
+        case .prairie: .prairie
+        case .lagon: .lagon
+        case .ciel: .ciel
+        case .lavande: .lavande
+        case .framboise: .framboise
+        }
+    }
+
+    private static func ffiColor(from c: CoucouContactColor) -> FfiContactColor {
+        switch c {
+        case .coquelicot: .coquelicot
+        case .mandarine: .mandarine
+        case .tournesol: .tournesol
+        case .prairie: .prairie
+        case .lagon: .lagon
+        case .ciel: .ciel
+        case .lavande: .lavande
+        case .framboise: .framboise
+        }
+    }
+
+    private static func sentAudioDirectory() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        var dir = appSupport.appendingPathComponent("Coucou/sent-audio", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+        return dir
+    }
+
+    private static func saveSentAudio(msgId: String, pcm: [Int16]) {
+        guard !pcm.isEmpty else { return }
+        let fileURL = sentAudioDirectory().appendingPathComponent("\(msgId).pcm")
+        var data = Data(capacity: pcm.count * 2)
+        for sample in pcm {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+    }
+
+    private static func loadSentAudio(msgId: String) -> [Int16] {
+        let fileURL = sentAudioDirectory().appendingPathComponent("\(msgId).pcm")
+        guard let data = try? Data(contentsOf: fileURL), data.count >= 2 else { return [] }
+        let count = data.count / 2
+        var out = [Int16]()
+        out.reserveCapacity(count)
+        data.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let lo = UInt16(raw[i * 2])
+                let hi = UInt16(raw[i * 2 + 1]) << 8
+                out.append(Int16(bitPattern: lo | hi))
+            }
+        }
+        return out
+    }
+
+    private static func fallbackTonePCM(seconds: Int) -> [Int16] {
+        let count = max(1, min(seconds, 5)) * 24_000
+        return (0..<count).map { i in
+            let t = Double(i) / 24_000.0
+            return Int16(sin(2.0 * .pi * 523.25 * t) * 10_000.0)
+        }
     }
 
     public static func sampleWaveform(seed: Int) -> [CGFloat] {

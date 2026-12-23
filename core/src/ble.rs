@@ -144,7 +144,11 @@ pub enum BleResponse {
     WifiList(Vec<WifiNetworkInfo>),
     WifiConnected { ssid: String },
     WifiError { reason: String },
-    AdminEnrolled { box_card: PeerIdentityCard },
+    AdminEnrolled {
+        box_card: PeerIdentityCard,
+        #[serde(default)]
+        box_iroh_addr_json: String,
+    },
     SetupFinished,
     Error(String),
 }

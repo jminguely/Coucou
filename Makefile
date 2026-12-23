@@ -1,4 +1,4 @@
-.PHONY: help dev dev-ios sim branding build-core build-apple test test-e2e security-check clean release-ios-check release-ios release-ios-dry
+.PHONY: help doctor dev dev-ios sim branding build-core build-apple build-pi test test-e2e security-check clean release-ios-check release-ios release-ios-dry
 
 .DEFAULT_GOAL := help
 
@@ -7,6 +7,10 @@ help:
 	@echo "Coucou — Standard Commands"
 	@echo ""
 	@awk '/^## /{doc=substr($$0,4)} /^[a-zA-Z0-9_-]+:/{if(doc){printf "  \033[1m%-20s\033[0m %s\n", substr($$1,1,length($$1)-1), doc; doc=""}}' $(MAKEFILE_LIST)
+
+## Check local toolchain readiness (macOS Simulator, iPhone device, Raspberry Pi 3B)
+doctor:
+	./scripts/doctor.sh
 
 ## Generate Xcode projects and open Coucou companion iOS app
 dev-ios:
@@ -23,6 +27,10 @@ build-core:
 ## Build UniFFI Swift bindings & CoucouFFI.xcframework for macOS (and iOS when rustup targets exist)
 build-apple:
 	./scripts/build-apple-ffi.sh
+
+## Cross-compile coucou-device and build deployment bundle in dist/pi3b/ for Raspberry Pi 3B
+build-pi:
+	./scripts/build-pi3b.sh
 
 ## Generate and open CoucouSimulator macOS app (linked to live Rust coucou-device)
 sim: build-apple

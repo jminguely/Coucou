@@ -12,6 +12,7 @@ const PN532_PN532_TO_HOST: u8 = 0xD5;
 
 pub const CMD_GET_FIRMWARE_VERSION: u8 = 0x02;
 pub const CMD_SAM_CONFIGURATION: u8 = 0x14;
+pub const CMD_RF_CONFIGURATION: u8 = 0x32;
 pub const CMD_IN_LIST_PASSIVE_TARGET: u8 = 0x4A;
 
 pub const PN532_ACK_FRAME: [u8; 6] = [0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00];
@@ -46,6 +47,12 @@ pub fn build_pn532_command_frame(cmd_and_params: &[u8]) -> Result<Vec<u8>> {
 /// Command bytes for `SAMConfiguration(Normal, timeout=50ms, IRQ=1)`.
 pub fn cmd_sam_configuration() -> Vec<u8> {
     vec![CMD_SAM_CONFIGURATION, 0x01, 0x14, 0x01]
+}
+
+/// Command bytes for `RFConfiguration(MaxRetries)`:
+/// `MxRtyATR=0xFF`, `MxRtyPSL=0x01`, `MxRtyPassiveActivation=0x0A` (~40 ms poll, strong through LED ring + plexi).
+pub fn cmd_rf_config_max_retries() -> Vec<u8> {
+    vec![CMD_RF_CONFIGURATION, 0x05, 0xFF, 0x01, 0x0A]
 }
 
 /// Command bytes for `InListPassiveTarget(max_targets=1, baud=106kbps Type A / NTAG215)`.
@@ -124,20 +131,56 @@ impl LinuxPn532I2c {
         i2c.set_slave_address(PN532_I2C_ADDR)
             .map_err(|e| CoucouError::Storage(format!("PN532 address 0x24 failed: {e}")))?;
         let mut dev = Self { i2c };
-        dev.configure_sam()?;
-        Ok(dev)
+        let mut last_err = None;
+        for _ in 0..3 {
+            // Per NXP PN532 UM0701-02 §6.2.4, only ever read >1 byte if the 1-byte RDY status is 0x01.
+            let mut status = [0u8; 1];
+            if dev.i2c.read(&mut status).is_ok() && status[0] == 0x01 {
+                let mut flush = [0u8; 32];
+                let _ = dev.i2c.read(&mut flush);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            match dev.configure_sam() {
+                Ok(()) => return Ok(dev),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| CoucouError::Transport("PN532 init failed".into())))
     }
 
     pub fn configure_sam(&mut self) -> Result<()> {
-        let frame = build_pn532_command_frame(&cmd_sam_configuration())?;
-        self.transact(&frame)?;
+        let sam = build_pn532_command_frame(&cmd_sam_configuration())?;
+        self.transact(&sam)?;
+        let rf = build_pn532_command_frame(&cmd_rf_config_max_retries())?;
+        self.transact(&rf)?;
         Ok(())
     }
 
     pub fn poll_uid(&mut self) -> Result<Option<String>> {
         let frame = build_pn532_command_frame(&cmd_in_list_passive_target())?;
-        let resp = self.transact(&frame)?;
-        extract_uid_from_passive_target(&resp)
+        match self.transact(&frame) {
+            Ok(resp) => {
+                let uid = extract_uid_from_passive_target(&resp)?;
+                if uid.is_none() {
+                    // Briefly drop the 13.56 MHz RF field so a stationary card in ACTIVE/HALT
+                    // resets cleanly and is immediately re-detected on the next poll.
+                    if let Ok(rf_off) = build_pn532_command_frame(&[CMD_RF_CONFIGURATION, 0x01, 0x00]) {
+                        let _ = self.transact(&rf_off);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                Ok(uid)
+            }
+            Err(e) => {
+                // Wait briefly and re-sync SAM/RF configuration without illegal I2C reads.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let _ = self.configure_sam();
+                Err(e)
+            }
+        }
     }
 
     fn transact(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
@@ -157,6 +200,9 @@ impl LinuxPn532I2c {
         if ack_buf[1..7] != PN532_ACK_FRAME {
             return Err(CoucouError::Protocol("PN532 missing ACK".into()));
         }
+
+        // Allow PN532 to clear its ACK ready flag before polling for the actual response frame.
+        thread::sleep(Duration::from_millis(5));
 
         // Wait for ready byte (0x01) + data response
         self.wait_ready(Duration::from_millis(250))?;

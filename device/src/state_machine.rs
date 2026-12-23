@@ -258,8 +258,15 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     self.leds
                         .show(LedPattern::CardSelected { color: peer.color }, brightness);
                     if !already_selected {
-                        self.audio
-                            .play_spoken_name(&peer.node_id, settings.max_volume_pct);
+                        if let Ok(Some(raw)) = self.store.read_spoken_label(&peer.node_id)
+                            && let Some(pcm) = decode_audio_pcm_v1(&raw)
+                            && !pcm.is_empty()
+                        {
+                            self.audio.play_voice_pcm(&pcm, settings.max_volume_pct);
+                        } else {
+                            self.audio
+                                .play_spoken_name(&peer.node_id, settings.max_volume_pct);
+                        }
                     }
                 }
             }
@@ -390,6 +397,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                             )?
                         {
                             actions.push(action);
+                        } else {
+                            self.leds.show(LedPattern::RecordingRed, brightness);
                         }
                     }
                     BoxState::CardSelected {
@@ -414,10 +423,15 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         self.state = BoxState::Idle;
                         self.refresh_idle_leds();
                     }
-                    BoxState::NfcPairingMode { started_at_ms, .. }
-                        if now.saturating_sub(started_at_ms) >= NFC_PAIRING_TIMEOUT_MS =>
-                    {
-                        self.state = BoxState::Idle;
+                    BoxState::NfcPairingMode { started_at_ms, color, .. } => {
+                        if now.saturating_sub(started_at_ms) >= NFC_PAIRING_TIMEOUT_MS {
+                            self.state = BoxState::Idle;
+                            self.refresh_idle_leds();
+                        } else {
+                            self.leds.show(LedPattern::NfcPairingPulse { color }, brightness);
+                        }
+                    }
+                    BoxState::Idle => {
                         self.refresh_idle_leds();
                     }
                     _ => {}

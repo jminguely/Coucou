@@ -93,21 +93,38 @@ struct LiveLedRingPreview: View {
     }
 }
 
-/// Crisp 28-bar voice amplitude waveform inside `VoiceMessageRow`.
+/// Responsive voice amplitude waveform inside `VoiceBubbleRow` that scales cleanly
+/// to the available width on every iPhone screen size without crowding the duration label.
 struct VoiceWaveformView: View {
     let peaks: [CGFloat]
     let progress: Double
     let activeColor: Color
 
     var body: some View {
-        HStack(alignment: .center, spacing: 3) {
-            ForEach(Array(peaks.enumerated()), id: \.offset) { idx, peak in
-                let fraction = Double(idx) / Double(max(1, peaks.count - 1))
-                Capsule()
-                    .fill(fraction <= progress ? activeColor : CoucouTheme.inkTertiary.opacity(0.35))
-                    .frame(width: 3, height: max(5, peak * 26))
+        GeometryReader { geo in
+            let barCount = max(12, min(28, Int((geo.size.width + 2.5) / 5.5)))
+            let sampled = Self.resample(peaks, to: barCount)
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(Array(sampled.enumerated()), id: \.offset) { idx, peak in
+                    let fraction = Double(idx) / Double(max(1, sampled.count - 1))
+                    Capsule()
+                        .fill(fraction <= progress ? activeColor : CoucouTheme.inkTertiary.opacity(0.35))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: max(5, peak * 26))
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
+        .frame(maxWidth: .infinity)
         .frame(height: 28)
+    }
+
+    private static func resample(_ input: [CGFloat], to count: Int) -> [CGFloat] {
+        guard !input.isEmpty, count > 0 else { return Array(repeating: 0.25, count: max(1, count)) }
+        if input.count == count { return input }
+        return (0..<count).map { i in
+            let pos = Double(i) * Double(input.count - 1) / Double(max(1, count - 1))
+            return input[min(input.count - 1, max(0, Int(pos.rounded())))]
+        }
     }
 }
