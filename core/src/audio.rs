@@ -1,5 +1,8 @@
 //! Audio processing helpers: DC-offset removal, loudness normalization,
+//! speech-clarity biquad EQ tuned for small ABS enclosures (Teko 215P.5 + 5 W 4 Ω speaker),
 //! soft peak limiting, and 32-bar waveform peak extraction for companion UI.
+
+use std::f64::consts::PI;
 
 /// Standard mono capture/playback sample rate across Pi 3B and iOS/macOS.
 pub const SAMPLE_RATE_HZ: u32 = 24_000;
@@ -9,6 +12,126 @@ pub const MIN_VOICE_DURATION_MS: u32 = 800;
 
 /// Maximum voice message duration (60 s).
 pub const MAX_VOICE_DURATION_MS: u32 = 60_000;
+
+/// Direct Form II Transposed 2nd-order IIR biquad filter (zero heap allocations).
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn from_coeffs(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// 2nd-order Butterworth High-Pass Filter (Audio EQ Cookbook).
+    fn high_pass(sample_rate: f64, cutoff_hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * cutoff_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        Self::from_coeffs(b0, b1, b2, a0, a1, a2)
+    }
+
+    /// 2nd-order Low-Pass Filter (Audio EQ Cookbook).
+    fn low_pass(sample_rate: f64, cutoff_hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * cutoff_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        Self::from_coeffs(b0, b1, b2, a0, a1, a2)
+    }
+
+    /// Peaking EQ bell filter (`gain_db` positive boosts, negative cuts).
+    fn peaking(sample_rate: f64, center_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * center_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        Self::from_coeffs(b0, b1, b2, a0, a1, a2)
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Applies speech-clarity EQ tuned for small ABS enclosures (Teko 215P.5 + MAX98357A + 5 W 4 Ω):
+/// 1. 240 Hz 2nd-order High-Pass (removes muddy sub-bass & box boominess)
+/// 2. -4.5 dB Peaking cut @ 360 Hz (removes hollow plastic enclosure resonance)
+/// 3. +5.5 dB Peaking presence boost @ 2.8 kHz (crisp speech consonants & intelligibility)
+/// 4. 6.8 kHz Low-Pass (tames small-cone harshness)
+/// 5. Loud bedroom RMS normalization + gentle soft-knee limiter (zero clipping)
+pub fn apply_voice_clarity_eq_i16(samples: &mut [i16]) {
+    if samples.is_empty() {
+        return;
+    }
+    let sr = f64::from(SAMPLE_RATE_HZ);
+    let mut hp = Biquad::high_pass(sr, 240.0, 0.707);
+    let mut box_cut = Biquad::peaking(sr, 360.0, 1.1, -4.5);
+    let mut presence = Biquad::peaking(sr, 2_800.0, 0.85, 5.5);
+    let mut lp = Biquad::low_pass(sr, 6_800.0, 0.707);
+
+    let mut filtered = Vec::with_capacity(samples.len());
+    let mut sum_sq = 0.0_f64;
+    for &s in samples.iter() {
+        let y = lp.process(presence.process(box_cut.process(hp.process(f64::from(s)))));
+        sum_sq += y * y;
+        filtered.push(y);
+    }
+
+    let rms = (sum_sq / (filtered.len() as f64)).sqrt();
+    let gain = if rms < 150.0 {
+        1.0
+    } else {
+        // Clear, loud bedroom playback target (~ -14 dBFS)
+        (6_400.0 / rms).clamp(0.25, 4.5)
+    };
+    let ceiling = 29_800.0;
+
+    for (dst, y) in samples.iter_mut().zip(filtered) {
+        let mut v = y * gain;
+        if v.abs() > ceiling {
+            let excess = (v.abs() - ceiling) / 32_767.0;
+            let shaped = ceiling + (32_767.0 - ceiling) * excess.tanh();
+            v = shaped.copysign(v);
+        }
+        *dst = v.clamp(-32_767.0, 32_767.0).round() as i16;
+    }
+}
 
 /// Normalizes mono 16-bit PCM in place: removes DC offset, scales toward a clear
 /// bedroom voice RMS target, and applies a gentle soft limiter to prevent clipping.
@@ -126,6 +249,34 @@ mod tests {
         let max_peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(max_peak > 4_000);
         assert!(max_peak <= 32_767);
+    }
+
+    #[test]
+    fn voice_clarity_eq_cuts_boomy_low_end_and_preserves_speech_presence() {
+        let sr = f64::from(SAMPLE_RATE_HZ);
+        let mut mixed: Vec<i16> = (0..4800)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                // Equal-amplitude 100 Hz muddy rumble + 2800 Hz speech presence
+                let low = (2.0 * PI * 100.0 * t).sin() * 4_000.0;
+                let mid = (2.0 * PI * 2_800.0 * t).sin() * 4_000.0;
+                (low + mid) as i16
+            })
+            .collect();
+
+        apply_voice_clarity_eq_i16(&mut mixed);
+
+        // Measure relative energy at 100 Hz vs 2800 Hz after settling (second half)
+        let tail = &mixed[2400..];
+        let mut low_acc = 0.0_f64;
+        let mut mid_acc = 0.0_f64;
+        for (idx, &s) in tail.iter().enumerate() {
+            let t = (idx as f64) / sr;
+            low_acc += f64::from(s) * (2.0 * PI * 100.0 * t).sin();
+            mid_acc += f64::from(s) * (2.0 * PI * 2_800.0 * t).sin();
+        }
+        // 2800 Hz presence must dominate 100 Hz boominess by > 10x (> 20 dB)!
+        assert!(mid_acc.abs() > low_acc.abs() * 10.0);
     }
 
     #[test]

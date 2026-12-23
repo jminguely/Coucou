@@ -652,6 +652,7 @@ fn handle_admin_command(
                     peer_count,
                     nfc_card_count,
                     contacts,
+                    firmware_version: env!("CARGO_PKG_VERSION").to_string(),
                 })
             })();
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))

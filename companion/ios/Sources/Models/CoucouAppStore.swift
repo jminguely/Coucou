@@ -65,6 +65,7 @@ public struct ManagedCoucouBox: Identifiable, Sendable {
     public var name: String
     public var wifiSsid: String
     public var isOnline: Bool
+    public var firmwareVersion: String? = nil
     public var maxVolumePct: Double
     public var quietStartHour: Int
     public var quietStartMinute: Int
@@ -85,8 +86,16 @@ public final class CoucouAppStore {
     public var conversations: [FamilyContactItem] = []
     public var lastSyncError: String?
 
+    /// Human-readable iOS app version & build number (e.g. `v0.1.0 (build 5)`).
+    public var appVersionLabel: String {
+        let short = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        return "v\(short) (build \(build))"
+    }
+
     /// Live Rust `CoucouCompanionClient` (`iroh` 1.7 + SQLite WAL + E2EE).
     private var rustClient: CoucouCompanionClient?
+    private var isSyncing = false
     private let defaults = UserDefaults.standard
     private let peerAddrsKey = "coucou.peerIrohAddrs.v1"
     private let userNameKey = "coucou.userFirstName.v1"
@@ -230,6 +239,7 @@ public final class CoucouAppStore {
                 try client.adminGetBoxState(boxIrohAddrJson: addrJson)
             }.value
             managedBoxes[bIdx].name = state.boxName
+            managedBoxes[bIdx].firmwareVersion = state.firmwareVersion.isEmpty ? "0.1.0" : state.firmwareVersion
             managedBoxes[bIdx].maxVolumePct = Double(state.maxVolumePct)
             managedBoxes[bIdx].quietStartHour = Int(state.quietStartMin) / 60
             managedBoxes[bIdx].quietStartMinute = Int(state.quietStartMin) % 60
@@ -681,8 +691,22 @@ public final class CoucouAppStore {
                     let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
                     self.lastSyncError = nil
                     self.rebuildConversationsFromRust(client: client, peers: peers)
+
+                    // If the message stayed queued (e.g. right after first Wi-Fi setup while iroh settles),
+                    // automatically flush outbox 2.5 s later so the very first message always delivers!
+                    let stillQueued = self.conversations
+                        .first(where: { $0.peerNodeIdHex == peerHex })?
+                        .messages.last(where: { !$0.isIncoming })?.deliveryState == .queued
+                    if stillQueued, let addr = addrJson {
+                        try? await Task.sleep(for: .milliseconds(2500))
+                        _ = try? await Task.detached {
+                            try client.flushOutboxTo(boxIrohAddrJson: addr, peerNodeIdHex: peerHex)
+                        }.value
+                        let refreshedPeers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+                        self.rebuildConversationsFromRust(client: client, peers: refreshedPeers)
+                    }
                 } catch {
-                    self.lastSyncError = "Envoi différé : \(error.localizedDescription)"
+                    self.lastSyncError = "Envoi différé : \(error.coucouFriendlyMessage)"
                 }
             }
             return
@@ -738,10 +762,29 @@ public final class CoucouAppStore {
         }
     }
 
-    /// Synchronizes both real `iroh` peers (pulling queued voice messages from Pi 3B)
+    /// Foreground auto-sync loop: keeps messages & delivery states live every 5 seconds while the app is open.
+    public func runForegroundAutoSyncLoop() async {
+        while !Task.isCancelled {
+            await syncAll()
+            try? await Task.sleep(for: .seconds(5))
+        }
+    }
+
+    /// Refreshes firmware version & live state for all managed boxes.
+    public func refreshAllManagedBoxes() async {
+        for box in managedBoxes where box.simPort == nil {
+            await refreshRealBoxState(boxID: box.id)
+        }
+    }
+
+    /// Synchronizes both real `iroh` peers (flushing queued outgoing voice + pulling incoming voice from Pi 3B)
     /// and Simulator boxes when running on macOS Simulator.
     public func syncAll() async {
-        // 1. Real Rust `iroh` pull from every paired box
+        guard !isSyncing else { return }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        // 1. Real Rust `iroh` flush + pull for every paired box
         if let client = rustClient {
             let addrMap = loadPeerAddrMap()
             let deleted = loadDeletedPeerIds()
@@ -749,6 +792,9 @@ public final class CoucouAppStore {
             for peer in peers where !deleted.contains(peer.nodeIdHex) {
                 if let addrJson = addrMap[peer.nodeIdHex] {
                     do {
+                        _ = try? await Task.detached {
+                            try client.flushOutboxTo(boxIrohAddrJson: addrJson, peerNodeIdHex: peer.nodeIdHex)
+                        }.value
                         _ = try await Task.detached {
                             try client.pullFromBox(boxIrohAddrJson: addrJson)
                         }.value

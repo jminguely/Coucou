@@ -253,6 +253,8 @@ pub enum AdminResult {
         nfc_card_count: u32,
         #[serde(default)]
         contacts: Vec<AdminContactInfo>,
+        #[serde(default)]
+        firmware_version: String,
     },
     NfcPairingStarted,
     InviteCreated {

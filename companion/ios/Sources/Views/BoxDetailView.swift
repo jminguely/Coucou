@@ -145,6 +145,38 @@ struct BoxDetailView: View {
                         .listRowBackground(CoucouTheme.surface)
                     }
 
+                    Section("Logiciel & mises à jour") {
+                        HStack {
+                            Label("Version de la boîte", systemImage: "cpu")
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                            Spacer()
+                            Text(box.firmwareVersion.map { "v\($0)" } ?? "Inconnue")
+                                .font(.subheadline.monospaced())
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        HStack {
+                            Label("Version de l’app", systemImage: "iphone")
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                            Spacer()
+                            Text(store.appVersionLabel)
+                                .font(.subheadline.monospaced())
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        HStack {
+                            Label("Mises à jour automatiques", systemImage: "checkmark.shield.fill")
+                                .foregroundStyle(CoucouTheme.statusOnline)
+                            Spacer()
+                            Text("OTA Ed25519")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(CoucouTheme.inkTertiary)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+                    }
+
                     Section {
                         Button(role: .destructive) {
                             showDeleteConfirm = true

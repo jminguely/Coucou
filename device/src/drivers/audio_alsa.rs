@@ -47,6 +47,40 @@ impl LinuxAlsaAudio {
             active_playback: None,
         }
     }
+
+    fn play_raw_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
+        self.stop_playback();
+        let scaled = scale_pcm_volume(pcm, volume_pct);
+        if let Ok(mut child) = Command::new("aplay")
+            .args([
+                "-q",
+                "-D",
+                &self.playback_device,
+                "-f",
+                "S16_LE",
+                "-r",
+                &SAMPLE_RATE_HZ.to_string(),
+                "-c",
+                "1",
+                "-t",
+                "raw",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut bytes = Vec::with_capacity(scaled.len() * 2);
+                for s in scaled {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                let _ = std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                });
+            }
+            self.active_playback = Some(child);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -106,47 +140,21 @@ impl AudioHal for LinuxAlsaAudio {
 
     fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8) {
         let pcm = synthesize_prompt_chime(prompt);
-        self.play_voice_pcm(&pcm, volume_pct.min(70));
+        self.play_raw_pcm(&pcm, volume_pct.min(70));
     }
 
     fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], volume_pct: u8) {
         // Warm 2-note tactile chime until parent-recorded spoken names are synced.
         let pcm = synthesize_notes(&[(587.33, 110), (880.0, 170)], 9_500.0);
-        self.play_voice_pcm(&pcm, volume_pct.min(70));
+        self.play_raw_pcm(&pcm, volume_pct.min(70));
     }
 
     fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
-        self.stop_playback();
-        let scaled = scale_pcm_volume(pcm, volume_pct);
-        if let Ok(mut child) = Command::new("aplay")
-            .args([
-                "-q",
-                "-D",
-                &self.playback_device,
-                "-f",
-                "S16_LE",
-                "-r",
-                &SAMPLE_RATE_HZ.to_string(),
-                "-c",
-                "1",
-                "-t",
-                "raw",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let mut bytes = Vec::with_capacity(scaled.len() * 2);
-                for s in scaled {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                let _ = std::thread::spawn(move || {
-                    let _ = stdin.write_all(&bytes);
-                });
-            }
-            self.active_playback = Some(child);
-        }
+        // Apply speech-clarity EQ (240 Hz HPF + -4.5 dB 360 Hz box cut + +5.5 dB 2.8 kHz presence)
+        // so voices cut cleanly through the small ABS Teko 215P.5 enclosure!
+        let mut eq_pcm = pcm.to_vec();
+        coucou_core::audio::apply_voice_clarity_eq_i16(&mut eq_pcm);
+        self.play_raw_pcm(&eq_pcm, volume_pct);
     }
 
     fn stop_playback(&mut self) {

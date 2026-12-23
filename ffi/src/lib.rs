@@ -1679,6 +1679,24 @@ impl CoucouCompanionClient {
         Ok(count as u32)
     }
 
+    /// Flushes any locally queued E2EE outbox messages to the given box over `iroh`.
+    pub fn flush_outbox_to(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+    ) -> Result<u32, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let count = self
+            .rt
+            .block_on(self.node.flush_outbox(&addr, &peer_id, now_unix_secs()))?;
+        Ok(count as u32)
+    }
+
     pub fn read_message_pcm(&self, msg_id: String) -> Result<Vec<i16>, FfiError> {
         let id = Uuid::parse_str(&msg_id).map_err(|e| FfiError::Protocol {
             message: format!("invalid msg_id: {e}"),
@@ -1815,9 +1833,11 @@ impl CoucouCompanionClient {
                 settings,
                 unread_count,
                 contacts,
+                firmware_version,
                 ..
             } => Ok(FfiAdminBoxState {
                 box_name: settings.box_name,
+                firmware_version,
                 max_volume_pct: settings.max_volume_pct,
                 quiet_start_min: settings.quiet_start_min,
                 quiet_end_min: settings.quiet_end_min,
@@ -2011,6 +2031,7 @@ pub struct FfiAdminContactInfo {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAdminBoxState {
     pub box_name: String,
+    pub firmware_version: String,
     pub max_volume_pct: u8,
     pub quiet_start_min: u16,
     pub quiet_end_min: u16,

@@ -229,7 +229,8 @@ impl BleSessionState {
                     println!("  [BLE] Configuring Wi-Fi SSID '{ssid}'...");
                     match connect_wifi_linux(&ssid, &passphrase) {
                         Ok(()) => {
-                            println!("  [BLE] Wi-Fi connected to '{ssid}'");
+                            println!("  [BLE] Wi-Fi connected to '{ssid}' — waiting 1.5s for DHCP/iroh route...");
+                            std::thread::sleep(Duration::from_millis(1500));
                             BleResponse::WifiConnected { ssid }
                         }
                         Err(reason) => {

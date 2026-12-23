@@ -33,6 +33,7 @@ pub const BLE_CONFIRM_TIMEOUT_MS: u64 = 30_000;
 pub const NFC_PAIRING_TIMEOUT_MS: u64 = 30_000;
 pub const COLOR_PREVIEW_SOLID_MS: u64 = 2_500;
 pub const COLOR_PREVIEW_TOTAL_MS: u64 = 4_000;
+pub const SENT_CONFIRM_MS: u64 = 1_500;
 pub const FACTORY_RESET_GAUGE_START_MS: u64 = 6_000;
 pub const FACTORY_RESET_HOLD_MS: u64 = 15_000;
 pub const FACTORY_RESET_CONFIRM_TIMEOUT_MS: u64 = 15_000;
@@ -127,6 +128,7 @@ pub struct CoucouBoxController<L, A, B, C> {
     combo_started_at_ms: Option<u64>,
     ble_triggered_in_combo: bool,
     color_preview: Option<(ContactColor, u64)>,
+    sent_confirm_until_ms: Option<u64>,
 }
 
 impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, A, B, C> {
@@ -154,6 +156,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             combo_started_at_ms: None,
             ble_triggered_in_combo: false,
             color_preview: None,
+            sent_confirm_until_ms: None,
         };
         ctrl.refresh_idle_leds();
         Ok(ctrl)
@@ -602,6 +605,21 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     }
                 }
 
+                // 2b. Hold happy green `SentConfirm` ring for 1.5 s after releasing Red
+                if let Some(until) = self.sent_confirm_until_ms {
+                    if now < until {
+                        self.leds.show(LedPattern::SentConfirm, brightness);
+                        return Ok(actions);
+                    } else {
+                        self.sent_confirm_until_ms = None;
+                        if let BoxState::CardSelected { color, .. } = self.state {
+                            self.leds.show(LedPattern::CardSelected { color }, brightness);
+                        } else if matches!(self.state, BoxState::Idle) {
+                            self.refresh_idle_leds();
+                        }
+                    }
+                }
+
                 // 3. Enforce timers & drive smooth 10 Hz LED animations per active state.
                 match self.state {
                     BoxState::Recording {
@@ -849,6 +867,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         )?;
         self.store.enqueue_outbox(&envelope, &waveform)?;
 
+        self.sent_confirm_until_ms = Some(now_ms + SENT_CONFIRM_MS);
         self.leds.show(LedPattern::SentConfirm, brightness);
         self.audio
             .play_prompt(SystemPrompt::ChimeSent, settings.max_volume_pct);

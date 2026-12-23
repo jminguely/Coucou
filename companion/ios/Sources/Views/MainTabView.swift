@@ -5,29 +5,40 @@ import SwiftUI
 /// - Invited Relatives (e.g. Mamie with 0 boxes) see a clean single-stack `Messages` screen.
 struct MainTabView: View {
     @Bindable var store: CoucouAppStore
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        if store.managedBoxes.isEmpty {
-            NavigationStack {
-                MessagesListView(store: store)
-            }
-        } else {
-            TabView {
+        Group {
+            if store.managedBoxes.isEmpty {
                 NavigationStack {
                     MessagesListView(store: store)
                 }
-                .tabItem {
-                    Label("Messages", systemImage: "bubble.left.and.bubble.right.fill")
-                }
+            } else {
+                TabView {
+                    NavigationStack {
+                        MessagesListView(store: store)
+                    }
+                    .tabItem {
+                        Label("Messages", systemImage: "bubble.left.and.bubble.right.fill")
+                    }
 
-                NavigationStack {
-                    BoxesListView(store: store)
+                    NavigationStack {
+                        BoxesListView(store: store)
+                    }
+                    .tabItem {
+                        Label("Mes boîtes", systemImage: "radio.fill")
+                    }
                 }
-                .tabItem {
-                    Label("Mes boîtes", systemImage: "radio.fill")
-                }
+                .tint(CoucouTheme.talkRedGlyph)
             }
-            .tint(CoucouTheme.talkRedGlyph)
+        }
+        .task {
+            await store.runForegroundAutoSyncLoop()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await store.syncAll() }
+            }
         }
     }
 }
@@ -196,6 +207,12 @@ struct BoxesListView: View {
                                 .font(.caption)
                                 .foregroundStyle(box.isOnline ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
 
+                                if let fw = box.firmwareVersion {
+                                    Text("v\(fw)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(CoucouTheme.inkTertiary)
+                                }
+
                                 if box.isQuietActive {
                                     Label("Heures calmes", systemImage: "moon.fill")
                                         .font(.caption)
@@ -215,9 +232,23 @@ struct BoxesListView: View {
                     }
                 }
             }
+
+            Section {} footer: {
+                Text("Coucou App \(store.appVersionLabel) • 100 % privé, sans serveur cloud")
+                    .font(.caption)
+                    .foregroundStyle(CoucouTheme.inkTertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 8)
+            }
         }
         .scrollContentBackground(.hidden)
         .background(CoucouTheme.canvas)
         .navigationTitle("Mes boîtes")
+        .refreshable {
+            await store.refreshAllManagedBoxes()
+        }
+        .task {
+            await store.refreshAllManagedBoxes()
+        }
     }
 }
