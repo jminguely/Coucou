@@ -48,13 +48,21 @@ if [[ "${COUCOU_DEV_SSH:-0}" == "1" ]]; then
 fi
 systemctl enable nftables
 
-echo "==> 5. Disabling SSH and Avahi for family production images"
+echo "==> 5. Configuring SSH and Avahi (disabled in prod, enabled in dev workshop)"
 if [[ "${COUCOU_DEV_SSH:-0}" != "1" ]]; then
-    systemctl disable --now ssh || true
-    systemctl disable --now avahi-daemon || true
+    systemctl disable ssh || true
+    systemctl disable avahi-daemon || true
+    if [[ -d /run/systemd/system ]]; then
+        systemctl stop ssh || true
+        systemctl stop avahi-daemon || true
+    fi
 else
-    systemctl enable --now ssh || true
-    systemctl enable --now avahi-daemon || true
+    systemctl enable ssh || true
+    systemctl enable avahi-daemon || true
+    if [[ -d /run/systemd/system ]]; then
+        systemctl start ssh || true
+        systemctl start avahi-daemon || true
+    fi
 fi
 
 echo "==> 6. Installing BlueZ D-Bus policy for 'coucou' and systemd service"
@@ -81,6 +89,10 @@ polkit.addRule(function(action, subject) {
     }
 });
 EOF
+chmod 0644 /etc/polkit-1/rules.d/50-coucou-wifi.rules
+systemctl restart polkit 2>/dev/null || true
+mkdir -p /etc/NetworkManager/conf.d
+printf '[connection]\nwifi.powersave = 2\n' >/etc/NetworkManager/conf.d/coucou-wifi-powersave.conf
 install -m 0644 "$(dirname "$0")/coucou-device.service" /etc/systemd/system/coucou-device.service
 systemctl daemon-reload
 systemctl enable coucou-device.service

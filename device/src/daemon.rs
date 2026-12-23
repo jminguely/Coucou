@@ -162,7 +162,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         setup_qr.ble_name
     );
 
-    // Spawn periodic systemd watchdog + hourly retention janitor
+    // Spawn periodic systemd watchdog + hourly retention janitor + 6h HTTPS OTA poller
     let janitor_store = Arc::clone(&net_store);
     tokio::spawn(async move {
         let mut watchdog_tick = tokio::time::interval(Duration::from_secs(10));
@@ -182,16 +182,24 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     });
 
     #[cfg(target_os = "linux")]
-    run_linux_hardware_loop(
-        data_dir,
-        &serial,
-        identity,
-        setup_qr,
-        Arc::clone(&net_store),
-        Arc::clone(&node),
-        admin_rx,
-    )
-    .await?;
+    {
+        let ota_restart_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::ota_updater::spawn_ota_poller(
+            app_dir.to_path_buf(),
+            Arc::clone(&ota_restart_pending),
+        );
+        run_linux_hardware_loop(
+            data_dir,
+            &serial,
+            identity,
+            setup_qr,
+            Arc::clone(&net_store),
+            Arc::clone(&node),
+            admin_rx,
+            ota_restart_pending,
+        )
+        .await?;
+    }
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -208,6 +216,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 async fn run_linux_hardware_loop(
     data_dir: &Path,
     serial: &str,
@@ -216,6 +225,7 @@ async fn run_linux_hardware_loop(
     net_store: Arc<Mutex<CoucouStore>>,
     node: Arc<CoucouNode>,
     mut admin_rx: tokio::sync::mpsc::UnboundedReceiver<AdminHookEvent>,
+    ota_restart_pending: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     use crate::drivers::{
         audio_alsa::LinuxAlsaAudio,
@@ -275,6 +285,7 @@ async fn run_linux_hardware_loop(
         .map(|m| m.msg_id)
         .collect();
     let loop_start = Instant::now();
+    let mut idle_since: Option<Instant> = None;
     let mut tick_count: u64 = 0;
 
     println!(
@@ -405,6 +416,22 @@ async fn run_linux_hardware_loop(
                 // 3. Advance state machine timers & smooth circular LED animations every 100 ms
                 if tick_count % 5 == 0 {
                     let _ = controller.handle(BoxEvent::Tick);
+
+                    // Track continuous Idle duration so staged OTA restarts only when untouched >= 5 min.
+                    if matches!(controller.state(), crate::state_machine::BoxState::Idle) {
+                        let since = *idle_since.get_or_insert_with(Instant::now);
+                        if ota_restart_pending.load(std::sync::atomic::Ordering::Acquire)
+                            && since.elapsed() >= Duration::from_secs(crate::ota_updater::OTA_IDLE_MIN_SECS)
+                        {
+                            println!(
+                                "coucou-ota: box idle >= {} s — exiting cleanly so systemd boots new A/B slot!",
+                                crate::ota_updater::OTA_IDLE_MIN_SECS
+                            );
+                            break;
+                        }
+                    } else {
+                        idle_since = None;
+                    }
                 }
             }
         }

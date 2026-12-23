@@ -1,6 +1,7 @@
-.PHONY: help doctor dev dev-ios sim branding build-core build-apple build-pi test test-e2e security-check clean release-ios-check release-ios release-ios-dry
+.PHONY: help doctor dev-ios sim branding build-core build-apple build-pi build-image ota-keygen release-pi release-pi-dry manufacture-box test test-e2e security-check clean release-ios-check release-ios release-ios-dry
 
 .DEFAULT_GOAL := help
+PROFILE ?= prod
 
 ## Print available Coucou (Helvet grammar) commands
 help:
@@ -22,9 +23,9 @@ branding:
 
 ## Build Rust workspace (coucou-core + coucou-device + coucou-ffi)
 build-core:
-	cargo build --workspace
+	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo build --workspace
 
-## Build UniFFI Swift bindings & CoucouFFI.xcframework for macOS (and iOS when rustup targets exist)
+## Build UniFFI Swift bindings & CoucouFFI.xcframework for macOS and iOS (device + simulator)
 build-apple:
 	./scripts/build-apple-ffi.sh
 
@@ -32,22 +33,42 @@ build-apple:
 build-pi:
 	./scripts/build-pi3b.sh
 
+## Build reproducible 3-partition Raspberry Pi 3B SD image (PROFILE=prod|dev)
+build-image:
+	./provisioning/build-image.sh $(PROFILE)
+
+## Generate Ed25519 OTA signing key in ~/.config/coucou/ota-signing.key and pin public key
+ota-keygen:
+	./scripts/ota-keygen.sh
+
+## Cross-compile, sign manifest.json, and verify OTA release locally without publishing
+release-pi-dry:
+	./scripts/release-pi-ota.sh --dry-run
+
+## Cross-compile, sign manifest.json, and publish Raspberry Pi 3B OTA release to GitHub Releases
+release-pi:
+	./scripts/release-pi-ota.sh
+
+## Run workshop QA, print A6 underside QR PDF sticker, and optionally lock down a new box
+manufacture-box:
+	./scripts/manufacture-box.sh
+
 ## Generate and open CoucouSimulator macOS app (linked to live Rust coucou-device)
 sim: build-apple
 	cd simulator/macos && xcodegen generate && open CoucouSimulator.xcodeproj
 
-## Run fast deterministic unit tests (Rust + Swift when present)
+## Run fast deterministic unit tests (Rust workspace)
 test:
-	cargo test --workspace --lib
+	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo test --workspace --lib
 
 ## Run multi-node E2E integration tests over real localhost iroh
 test-e2e:
-	cargo test --workspace --test e2e
+	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo test --workspace --test e2e
 
 ## Run strict clippy, adversarial Red Team security suite, and cargo audit (if installed)
 security-check:
-	cargo clippy --workspace --all-targets -- -D warnings
-	cargo test --workspace --test security
+	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo clippy --workspace --all-targets -- -D warnings
+	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo test --workspace --test security
 	@if cargo audit --version >/dev/null 2>&1; then \
 		cargo audit; \
 	else \
@@ -56,13 +77,15 @@ security-check:
 
 ## Verify App Store Connect API key and prerequisites for iOS TestFlight releases
 release-ios-check:
-	@echo "Configure scripts/helvet.conf and copy release scripts from ~/Dev/helvet/templates/scripts/ before TestFlight upload."
+	./scripts/release-ios-check.sh
 
-## Upload a new iOS build to TestFlight
-release-ios: release-ios-check
+## Archive iOS locally without uploading to TestFlight (dry-run)
+release-ios-dry:
+	./scripts/release-ios.sh --no-publish --yes
 
-## Archive iOS locally without uploading
-release-ios-dry: release-ios-check
+## Upload a new iOS build to TestFlight (Helvet release pipeline)
+release-ios:
+	./scripts/release-ios.sh
 
 ## Clean local build artifacts
 clean:

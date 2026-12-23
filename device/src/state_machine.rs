@@ -54,6 +54,9 @@ pub enum BoxState {
         card_present: bool,
         removed_at_ms: Option<u64>,
     },
+    UnknownCard {
+        uid: String,
+    },
     Recording {
         target_peer_id: [u8; 32],
         color: ContactColor,
@@ -188,12 +191,12 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 self.refresh_idle_leds();
             }
 
-            BoxEvent::IncomingVoiceArrived { color, .. } => {
+            BoxEvent::IncomingVoiceArrived { .. } => {
                 if !is_quiet && matches!(self.state, BoxState::Idle) {
                     self.audio.play_prompt(SystemPrompt::ChimeIncoming, settings.max_volume_pct);
                 }
                 if matches!(self.state, BoxState::Idle) {
-                    self.leds.show(LedPattern::UnreadPulse { color }, brightness);
+                    self.refresh_idle_leds();
                 }
             }
 
@@ -268,19 +271,38 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                                 .play_spoken_name(&peer.node_id, settings.max_volume_pct);
                         }
                     }
+                } else {
+                    // Unassigned / blank NFC card: gentle amber glow + "unknown card" chime once,
+                    // blocking accidental playback/recording for another contact until lifted.
+                    let already_unknown = matches!(
+                        &self.state,
+                        BoxState::UnknownCard { uid: prev } if prev == &uid
+                    );
+                    if !already_unknown {
+                        self.state = BoxState::UnknownCard { uid };
+                        self.leds.show(LedPattern::IdleOfflineAmber, brightness);
+                        self.audio
+                            .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+                    }
                 }
             }
 
             BoxEvent::NfcCardRemoved => {
                 // Never cancel active recording when the card slides or is removed!
-                if let BoxState::CardSelected {
-                    card_present,
-                    removed_at_ms,
-                    ..
-                } = &mut self.state
-                {
-                    *card_present = false;
-                    *removed_at_ms = Some(now);
+                match &mut self.state {
+                    BoxState::CardSelected {
+                        card_present,
+                        removed_at_ms,
+                        ..
+                    } => {
+                        *card_present = false;
+                        *removed_at_ms = Some(now);
+                    }
+                    BoxState::UnknownCard { .. } => {
+                        self.state = BoxState::Idle;
+                        self.refresh_idle_leds();
+                    }
+                    _ => {}
                 }
             }
 
@@ -304,7 +326,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     } => {
                         self.begin_recording(peer_node_id, color, now, &settings, brightness);
                     }
-                    BoxState::Idle => {
+                    BoxState::Idle | BoxState::UnknownCard { .. } => {
                         self.audio
                             .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
                     }
@@ -339,6 +361,12 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 self.green_down = true;
                 self.update_combo_timer(now);
                 if self.red_down {
+                    return Ok(actions);
+                }
+
+                if matches!(self.state, BoxState::UnknownCard { .. }) {
+                    self.audio
+                        .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
                     return Ok(actions);
                 }
 
@@ -572,10 +600,33 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 
         self.leds.show(LedPattern::PlayingGreen { color }, brightness);
         self.audio.set_amp_shutdown(false);
-        self.audio.play_spoken_name(&msg.peer_node_id, volume);
         let raw_audio = self.store.read_inbox_audio(msg.msg_id)?;
-        let pcm = decode_audio_pcm_v1(&raw_audio).unwrap_or_default();
-        self.audio.play_voice_pcm(&pcm, volume);
+        let msg_pcm = decode_audio_pcm_v1(&raw_audio).unwrap_or_default();
+
+        // Announce who sent the message ONLY when listening without a card placed
+        // (when the contact's card was just placed, its name was already spoken on card tap).
+        let should_announce_sender = peer_filter.is_none();
+        if should_announce_sender {
+            if let Ok(Some(label_raw)) = self.store.read_spoken_label(&msg.peer_node_id)
+                && let Some(label_pcm) = decode_audio_pcm_v1(&label_raw)
+                && !label_pcm.is_empty()
+            {
+                // Seamless single PCM stream: [spoken_name] + [250 ms pause] + [voice message]
+                let pause_samples = (coucou_core::audio::SAMPLE_RATE_HZ as usize) / 4;
+                let mut combined =
+                    Vec::with_capacity(label_pcm.len() + pause_samples + msg_pcm.len());
+                combined.extend_from_slice(&label_pcm);
+                combined.resize(label_pcm.len() + pause_samples, 0);
+                combined.extend_from_slice(&msg_pcm);
+                self.audio.play_voice_pcm(&combined, volume);
+            } else {
+                // No custom spoken label yet: play spoken-name hook (mock/chime) then voice PCM.
+                self.audio.play_spoken_name(&msg.peer_node_id, volume);
+                self.audio.play_voice_pcm(&msg_pcm, volume);
+            }
+        } else {
+            self.audio.play_voice_pcm(&msg_pcm, volume);
+        }
 
         self.store
             .mark_inbox_played(msg.msg_id, self.clock.now_utc_secs())?;
@@ -662,7 +713,7 @@ mod tests {
         StopRecording,
         Prompt(SystemPrompt),
         SpokenName([u8; 32]),
-        PlayVoice,
+        PlayVoice(usize),
         StopPlayback,
     }
 
@@ -695,8 +746,8 @@ mod tests {
         fn play_spoken_name(&mut self, peer_node_id: &[u8; 32], _volume_pct: u8) {
             self.calls.push(AudioCall::SpokenName(*peer_node_id));
         }
-        fn play_voice_pcm(&mut self, _pcm: &[i16], _volume_pct: u8) {
-            self.calls.push(AudioCall::PlayVoice);
+        fn play_voice_pcm(&mut self, pcm: &[i16], _volume_pct: u8) {
+            self.calls.push(AudioCall::PlayVoice(pcm.len()));
         }
         fn stop_playback(&mut self) {
             self.calls.push(AudioCall::StopPlayback);
@@ -873,6 +924,66 @@ mod tests {
         ctrl.handle(BoxEvent::Tick)?;
         assert!(matches!(ctrl.state(), BoxState::BleOnboarding { .. }));
         assert!(ctrl.ble().is_advertising());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_nfc_card_blocks_playback_and_spoken_name_only_plays_without_card()
+    -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+
+        // Save a custom parent-recorded spoken name for Mamie (400 samples)
+        let label_pcm = vec![2_000i16; 400];
+        ctrl.store_mut()
+            .save_spoken_label(&mamie_id, &encode_audio_pcm_v1(&label_pcm))?;
+
+        // Store one unread voice message from Mamie (100 samples)
+        let msg_pcm = vec![-1_500i16; 100];
+        let msg_id = Uuid::now_v7();
+        ctrl.store_mut().store_inbox_message(
+            msg_id,
+            &mamie_id,
+            1_500,
+            &[30, 60],
+            &encode_audio_pcm_v1(&msg_pcm),
+            1_700_000_000,
+        )?;
+
+        // 1. Place an unassigned NFC card -> enters UnknownCard, blocks Green & Red!
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04UNKNOWN999999".into(),
+        })?;
+        assert!(matches!(ctrl.state(), BoxState::UnknownCard { .. }));
+        let green_blocked = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert!(green_blocked.is_empty());
+        ctrl.handle(BoxEvent::GreenReleased)?;
+
+        // 2. Lift unknown card -> returns to Idle, Green plays [spoken_name + 250ms pause + msg]!
+        ctrl.handle(BoxEvent::NfcCardRemoved)?;
+        assert_eq!(*ctrl.state(), BoxState::Idle);
+        let played = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert_eq!(played.len(), 1);
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        let expected_combined_len = label_pcm.len() + 6_000 + msg_pcm.len();
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::PlayVoice(expected_combined_len))
+        );
+
+        // 3. Place Mamie's real card (speaks name on card tap), then press Green -> plays ONLY msg_pcm!
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04AABBCC112233".into(),
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::PlayVoice(label_pcm.len()))
+        );
+        let played_with_card = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert_eq!(played_with_card.len(), 1);
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::PlayVoice(msg_pcm.len()))
+        );
         Ok(())
     }
 }

@@ -9,5 +9,6 @@ pub mod daemon;
 pub mod drivers;
 pub mod hal;
 pub mod ota_guard;
+pub mod ota_updater;
 pub mod sd_notify;
 pub mod state_machine;

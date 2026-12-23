@@ -26,10 +26,10 @@ fi
 
 echo "==> Building coucou-device for ${TARGET}"
 if command -v cargo-zigbuild >/dev/null 2>&1; then
-    # Target glibc 2.36 (Raspberry Pi OS Bookworm / Debian 12 compatible)
-    cargo zigbuild -p coucou-device --release --target "${TARGET}.2.36"
+    # Target glibc 2.36 (Raspberry Pi OS Bookworm/Trixie compatible)
+    cargo zigbuild -p coucou-device --bin coucou-device --release --target "${TARGET}.2.36"
 else
-    cargo build -p coucou-device --release --target "${TARGET}"
+    cargo build -p coucou-device --bin coucou-device --release --target "${TARGET}"
 fi
 
 rm -rf "${OUT_DIR}"

@@ -13,6 +13,9 @@ struct BoxSetupWizardView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var step = 1
     @State private var qrInput = ""
+    @State private var currentConnectedSsid: String?
+    @State private var isBoxWifiOnline = false
+    @State private var showWifiChangeForm = false
     @State private var discoveredNetworks: [String] = []
     @State private var selectedWifi = ""
     @State private var wifiPassword = ""
@@ -36,19 +39,22 @@ struct BoxSetupWizardView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 20) {
-                if let errorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(CoucouTheme.talkRedGlyph)
-                        Text(errorMessage)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(CoucouTheme.inkPrimary)
-                        Spacer()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let errorMessage {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                .padding(.top, 2)
+                            Text(errorMessage)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .padding(12)
-                    .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
 
                 switch step {
                 case 1:
@@ -137,59 +143,116 @@ struct BoxSetupWizardView: View {
                     .disabled(qrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
 
                 case 3:
-                    Text("Connecter au Wi-Fi de la maison")
+                    Text("Wi-Fi de la boîte")
                         .font(.title2.bold())
                         .fontDesign(.rounded)
-                    Text("Choisissez le réseau Wi-Fi 2,4 GHz détecté par la boîte.")
-                        .foregroundStyle(CoucouTheme.inkSecondary)
 
-                    if !discoveredNetworks.isEmpty {
-                        Picker("Réseau Wi-Fi", selection: $selectedWifi) {
-                            ForEach(discoveredNetworks, id: \.self) { ssid in
-                                Text(ssid).tag(ssid)
+                    if let currentSsid = currentConnectedSsid, !showWifiChangeForm {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 12) {
+                                Image(systemName: isBoxWifiOnline ? "wifi" : "wifi.exclamationmark")
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(
+                                        isBoxWifiOnline ? CoucouTheme.listenGreenFill : CoucouTheme.statusOffline,
+                                        in: Circle()
+                                    )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(isBoxWifiOnline ? "Déjà connectée à « \(currentSsid) »" : "Réseau actuel : « \(currentSsid) »")
+                                        .font(.headline)
+                                        .fontDesign(.rounded)
+                                        .foregroundStyle(CoucouTheme.inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(isBoxWifiOnline ? "Connexion Internet vérifiée ✓" : "Connectée au Wi-Fi (accès Internet en attente)")
+                                        .font(.footnote)
+                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(16)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(isBoxWifiOnline ? CoucouTheme.listenGreenFill.opacity(0.45) : CoucouTheme.hairline, lineWidth: 1.5)
+                            )
+
+                            primaryButton("Continuer avec « \(currentSsid) »") {
+                                errorMessage = nil
+                                selectedWifi = currentSsid
+                                step = 4
+                            }
+
+                            Button {
+                                errorMessage = nil
+                                showWifiChangeForm = true
+                            } label: {
+                                Label("Changer de réseau Wi-Fi", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.inkPrimary)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.hairline))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Text("Choisissez le réseau Wi-Fi 2,4 GHz détecté par la boîte.")
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !discoveredNetworks.isEmpty {
+                            Picker("Réseau Wi-Fi", selection: $selectedWifi) {
+                                ForEach(discoveredNetworks, id: \.self) { ssid in
+                                    Text(ssid).tag(ssid)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            .frame(maxHeight: 115)
+                        }
+
+                        TextField("Nom du réseau Wi-Fi (SSID)", text: $selectedWifi)
+                            .padding(12)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                        SecureField("Mot de passe Wi-Fi (8 car. min)", text: $wifiPassword)
+                            .padding(12)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                        Text("Astuce : le Raspberry Pi 3B utilise uniquement la bande Wi-Fi 2,4 GHz.")
+                            .font(.caption)
+                            .foregroundStyle(CoucouTheme.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let statusText {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(statusText)
+                                    .font(.footnote)
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        .pickerStyle(.inline)
-                        .frame(maxHeight: 115)
-                    }
 
-                    TextField("Nom du réseau Wi-Fi (SSID)", text: $selectedWifi)
-                        .padding(12)
-                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                    SecureField("Mot de passe Wi-Fi (8 car. min)", text: $wifiPassword)
-                        .padding(12)
-                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                    Text("Astuce : le Raspberry Pi 3B utilise uniquement la bande Wi-Fi 2,4 GHz.")
-                        .font(.caption)
-                        .foregroundStyle(CoucouTheme.inkTertiary)
-
-                    if let statusText {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(statusText)
-                                .font(.footnote)
-                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        primaryButton(isConnecting ? "Connexion Wi-Fi…" : "Connecter la boîte au Wi-Fi") {
+                            Task { await configureWifiAndProceed() }
                         }
-                    }
+                        .disabled(selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || wifiPassword.count < 8 || isConnecting)
+                        .padding(.top, 8)
 
-                    Spacer()
-                    primaryButton(isConnecting ? "Connexion Wi-Fi…" : "Connecter la boîte au Wi-Fi") {
-                        Task { await configureWifiAndProceed() }
-                    }
-                    .disabled(selectedWifi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || wifiPassword.count < 8 || isConnecting)
-
-                    if bleSession != nil {
-                        Button("La boîte est déjà sur le bon Wi-Fi — Passer") {
-                            errorMessage = nil
-                            step = 4
+                        if let currentSsid = currentConnectedSsid {
+                            Button("Annuler — Garder « \(currentSsid) »") {
+                                errorMessage = nil
+                                selectedWifi = currentSsid
+                                showWifiChangeForm = false
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .frame(maxWidth: .infinity)
                         }
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-                        .frame(maxWidth: .infinity)
                     }
 
                 case 4:
@@ -257,8 +320,10 @@ struct BoxSetupWizardView: View {
                         dismiss()
                     }
                 }
+                }
+                .padding(24)
             }
-            .padding(24)
+            .scrollDismissesKeyboard(.interactively)
             .background(CoucouTheme.canvas.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -318,12 +383,17 @@ struct BoxSetupWizardView: View {
             statusText = "Scan des réseaux Wi-Fi 2,4 GHz par la boîte…"
             let scanReq = try session.encryptScanWifi()
             let scanReply = try await transport.sendFrame(scanReq)
-            let nets = try session.decryptWifiList(reply: scanReply)
+            let scan = try session.decryptWifiScan(reply: scanReply)
 
             bleSession = session
             bleTransport = transport
-            discoveredNetworks = nets.map(\.ssid)
-            if let first = discoveredNetworks.first {
+            currentConnectedSsid = scan.currentSsid
+            isBoxWifiOnline = scan.isOnline
+            showWifiChangeForm = (scan.currentSsid == nil)
+            discoveredNetworks = scan.networks.map(\.ssid)
+            if let current = scan.currentSsid {
+                selectedWifi = current
+            } else if let first = discoveredNetworks.first {
                 selectedWifi = first
             }
             step = 3

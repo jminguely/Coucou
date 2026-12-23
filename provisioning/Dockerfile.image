@@ -1,0 +1,20 @@
+# Minimal Debian Bookworm image builder container for Raspberry Pi 3B Coucou SD images.
+# Built with `--platform linux/arm64` (native on Apple Silicon, zero slow emulation).
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    dosfstools \
+    e2fsprogs \
+    fdisk \
+    gawk \
+    kpartx \
+    mount \
+    parted \
+    udev \
+    util-linux \
+    xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

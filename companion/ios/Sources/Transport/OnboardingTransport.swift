@@ -109,7 +109,7 @@ public final class CoreBluetoothOnboardingTransport: NSObject, OnboardingTranspo
                     offset = end
                 }
 
-                self.queue.asyncAfter(deadline: .now() + 25) {
+                self.queue.asyncAfter(deadline: .now() + 35) {
                     if let pending = self.responseContinuation {
                         self.responseContinuation = nil
                         pending.resume(throwing: OnboardingTransportError.timeout)
@@ -155,8 +155,14 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
-        if let target = targetBleName, !target.isEmpty, let name = localName, !name.isEmpty, name != target {
+        // Never reject based on iOS's stale cached `peripheral.name` (e.g. after a box factory reset
+        // changes `Coucou-XXXX` on the same Pi 3B Bluetooth MAC). We already scan strictly for
+        // `CoucouBleUUIDs.service`, and `BleHandshakeGate` cryptographically authenticates the exact box!
+        if let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
+           let target = targetBleName,
+           !target.isEmpty,
+           !advName.isEmpty,
+           advName != target {
             return
         }
         central.stopScan()

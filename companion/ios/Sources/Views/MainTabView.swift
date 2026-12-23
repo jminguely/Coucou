@@ -177,9 +177,9 @@ struct BoxesListView: View {
 
     var body: some View {
         List {
-            ForEach($store.managedBoxes) { $box in
+            ForEach(store.managedBoxes) { box in
                 NavigationLink {
-                    BoxDetailView(store: store, box: $box)
+                    BoxDetailView(store: store, boxID: box.id)
                 } label: {
                     HStack(spacing: 14) {
                         CoucouHaloAvatar(name: box.name, color: .ciel, size: 48)

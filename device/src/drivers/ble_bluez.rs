@@ -39,7 +39,9 @@ use super::{
         BlePacketReassembler, COUCOU_BLE_RX_CHAR_UUID, COUCOU_BLE_SERVICE_UUID,
         COUCOU_BLE_TX_CHAR_UUID, chunk_ble_packet,
     },
-    wifi_nmcli::{connect_wifi_linux, scan_wifi_24ghz_linux},
+    wifi_nmcli::{
+        connect_wifi_linux, current_wifi_ssid_linux, is_wifi_online_linux, scan_wifi_24ghz_linux,
+    },
 };
 
 #[cfg(target_os = "linux")]
@@ -51,7 +53,7 @@ const BLE_RX_CHAR_PATH: &str = "/ch/helvet/coucou/ble/service0/char_rx";
 #[cfg(target_os = "linux")]
 const BLE_TX_CHAR_PATH: &str = "/ch/helvet/coucou/ble/service0/char_tx";
 #[cfg(target_os = "linux")]
-const BLE_ADV_PATH: &str = "/ch/helvet/coucou/ble/adv0";
+const BLE_ADV_PATH: &str = "/ch/helvet/coucou/adv0";
 #[cfg(target_os = "linux")]
 const BLUEZ_ADAPTER_PATH: &str = "/org/bluez/hci0";
 
@@ -119,9 +121,18 @@ impl BleSessionState {
         let response = match cmd {
             BleCommand::ScanWifi => {
                 println!("  [BLE] Scanning 2.4 GHz Wi-Fi networks...");
+                let current_ssid = current_wifi_ssid_linux();
+                let is_online = is_wifi_online_linux();
                 let nets = scan_wifi_24ghz_linux();
-                println!("  [BLE] Found {} 2.4 GHz network(s)", nets.len());
-                BleResponse::WifiList(nets)
+                println!(
+                    "  [BLE] Wi-Fi status: current={current_ssid:?}, online={is_online}, found {} 2.4 GHz network(s)",
+                    nets.len()
+                );
+                BleResponse::WifiList {
+                    current_ssid,
+                    is_online,
+                    networks: nets,
+                }
             }
             BleCommand::ConfigureWifi { ssid, passphrase } => {
                 println!("  [BLE] Configuring Wi-Fi SSID '{ssid}'...");
@@ -210,6 +221,7 @@ impl GattServiceInterface {
 
 #[cfg(target_os = "linux")]
 struct GattTxCharInterface {
+    state: Arc<Mutex<BleSessionState>>,
     value: Arc<Mutex<Vec<u8>>>,
     notifying: Arc<Mutex<bool>>,
 }
@@ -250,11 +262,20 @@ impl GattTxCharInterface {
         if let Ok(mut g) = self.notifying.lock() {
             *g = true;
         }
+        // Reset session whenever a client subscribes so re-scanning the QR after a cancel always works cleanly.
+        if let Ok(mut st) = self.state.lock() {
+            st.session = None;
+            st.reassembler.reset();
+        }
     }
 
     fn stop_notify(&self) {
         if let Ok(mut g) = self.notifying.lock() {
             *g = false;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.session = None;
+            st.reassembler.reset();
         }
     }
 }
@@ -303,48 +324,50 @@ impl GattRxCharInterface {
             return;
         };
 
-        // Run potentially blocking Wi-Fi/crypto operations off the D-Bus I/O thread
+        // Return immediately from D-Bus `WriteValue` so BlueZ sends the ATT Write Response in <1 ms;
+        // execute Wi-Fi/crypto work & TX notifications asynchronously without risking D-Bus timeouts!
         let state_arc = Arc::clone(&self.state);
-        let reply = match tokio::task::spawn_blocking(move || {
-            let Ok(mut st) = state_arc.lock() else {
-                return vec![0x01];
-            };
-            st.handle_packet(&packet)
-        })
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => vec![0x01],
-        };
-
-        let Ok(chunks) = chunk_ble_packet(&reply, 20) else {
-            return;
-        };
-
-        let Ok(tx_ref) = self
-            .conn
-            .object_server()
-            .interface::<_, GattTxCharInterface>(BLE_TX_CHAR_PATH)
+        let tx_value_arc = Arc::clone(&self.tx_value);
+        let conn_clone = self.conn.clone();
+        tokio::spawn(async move {
+            let reply = match tokio::task::spawn_blocking(move || {
+                let Ok(mut st) = state_arc.lock() else {
+                    return vec![0x01];
+                };
+                st.handle_packet(&packet)
+            })
             .await
-        else {
-            return;
-        };
+            {
+                Ok(r) => r,
+                Err(_) => vec![0x01],
+            };
 
-        for chunk in chunks {
-            if let Ok(mut v) = self.tx_value.lock() {
-                *v = chunk;
+            let Ok(chunks) = chunk_ble_packet(&reply, 20) else {
+                return;
+            };
+
+            let Ok(tx_ref) = conn_clone
+                .object_server()
+                .interface::<_, GattTxCharInterface>(BLE_TX_CHAR_PATH)
+                .await
+            else {
+                return;
+            };
+
+            for chunk in chunks {
+                if let Ok(mut v) = tx_value_arc.lock() {
+                    *v = chunk;
+                }
+                let emitter: SignalEmitter<'_> = tx_ref.signal_emitter().clone();
+                let _ = tx_ref.get().await.value_changed(&emitter).await;
+                tokio::time::sleep(Duration::from_millis(18)).await;
             }
-            let emitter: SignalEmitter<'_> = tx_ref.signal_emitter().clone();
-            let _ = tx_ref.get().await.value_changed(&emitter).await;
-            tokio::time::sleep(Duration::from_millis(18)).await;
-        }
+        });
     }
 }
 
 #[cfg(target_os = "linux")]
-struct LeAdvertisementInterface {
-    ble_name: String,
-}
+struct LeAdvertisementInterface;
 
 #[cfg(target_os = "linux")]
 #[interface(name = "org.bluez.LEAdvertisement1")]
@@ -354,19 +377,12 @@ impl LeAdvertisementInterface {
         "peripheral".to_string()
     }
 
+    /// Strict BLE 4.1 31-byte legacy PDU budget on Pi 3B (BCM43438):
+    /// Flags (3 B) + 128-bit Service UUID (18 B) = 21 B <= 31 B!
+    /// (`Adapter1.Alias` supplies `Coucou-XXXX` in the separate Scan Response packet.)
     #[zbus(property, name = "ServiceUUIDs")]
     fn service_uuids(&self) -> Vec<String> {
         vec![COUCOU_BLE_SERVICE_UUID.to_string()]
-    }
-
-    #[zbus(property, name = "LocalName")]
-    fn local_name(&self) -> String {
-        self.ble_name.clone()
-    }
-
-    #[zbus(property, name = "IncludeTxPower")]
-    fn include_tx_power(&self) -> bool {
-        true
     }
 
     fn release(&self) {}
@@ -462,6 +478,7 @@ async fn run_bluez_controller(
         .at(
             BLE_TX_CHAR_PATH,
             GattTxCharInterface {
+                state: Arc::clone(&state),
                 value: Arc::clone(&tx_value),
                 notifying: Arc::clone(&tx_notifying),
             },
@@ -486,12 +503,7 @@ async fn run_bluez_controller(
         return;
     }
     if let Err(e) = server
-        .at(
-            BLE_ADV_PATH,
-            LeAdvertisementInterface {
-                ble_name: ble_name.clone(),
-            },
-        )
+        .at(BLE_ADV_PATH, LeAdvertisementInterface)
         .await
     {
         eprintln!("coucou-ble: LEAdvertisement export failed: {e}");
@@ -510,11 +522,27 @@ async fn run_bluez_controller(
                     st.session = None;
                     st.reassembler.reset();
                 }
-                if let Err(e) = start_bluez_ble(&conn, &ble_name).await {
-                    eprintln!("coucou-ble: failed to start BLE advertising ({e})");
-                } else {
-                    is_registered = true;
-                    println!("coucou-ble: BlueZ GATT peripheral ADVERTISING as '{ble_name}'");
+                let mut last_err = None;
+                for attempt in 1..=8 {
+                    match start_bluez_ble(&conn, &ble_name).await {
+                        Ok(adapter) => {
+                            is_registered = true;
+                            last_err = None;
+                            println!(
+                                "coucou-ble: BlueZ GATT peripheral ADVERTISING on {adapter} as '{ble_name}'"
+                            );
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 8 {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = last_err {
+                    eprintln!("coucou-ble: failed to start BLE advertising after 8 attempts ({e})");
                 }
             }
             BleControlCmd::StopAdvertising => {
@@ -534,12 +562,37 @@ async fn run_bluez_controller(
 }
 
 #[cfg(target_os = "linux")]
-async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<(), zbus::Error> {
+async fn find_bluez_adapter(conn: &Connection) -> Result<String, zbus::Error> {
+    let reply = conn
+        .call_method(
+            Some("org.bluez"),
+            "/",
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .await?;
+    let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> =
+        reply.body().deserialize()?;
+    for (path, ifaces) in objects {
+        if ifaces.contains_key("org.bluez.GattManager1")
+            && ifaces.contains_key("org.bluez.LEAdvertisingManager1")
+        {
+            return Ok(path.as_str().to_string());
+        }
+    }
+    Ok(BLUEZ_ADAPTER_PATH.to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zbus::Error> {
+    let adapter = find_bluez_adapter(conn).await?;
+
     // 1. Ensure adapter is powered on & alias matches ble_name
     let _ = conn
         .call_method(
             Some("org.bluez"),
-            BLUEZ_ADAPTER_PATH,
+            adapter.as_str(),
             Some("org.freedesktop.DBus.Properties"),
             "Set",
             &("org.bluez.Adapter1", "Powered", Value::Bool(true)),
@@ -548,7 +601,7 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<(), zbus::
     let _ = conn
         .call_method(
             Some("org.bluez"),
-            BLUEZ_ADAPTER_PATH,
+            adapter.as_str(),
             Some("org.freedesktop.DBus.Properties"),
             "Set",
             &("org.bluez.Adapter1", "Alias", Value::from(ble_name)),
@@ -560,7 +613,7 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<(), zbus::
     let app_path = ObjectPath::from_static_str_unchecked(BLE_APP_ROOT);
     conn.call_method(
         Some("org.bluez"),
-        BLUEZ_ADAPTER_PATH,
+        adapter.as_str(),
         Some("org.bluez.GattManager1"),
         "RegisterApplication",
         &(app_path, &empty_opts),
@@ -571,13 +624,13 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<(), zbus::
     let adv_path = ObjectPath::from_static_str_unchecked(BLE_ADV_PATH);
     conn.call_method(
         Some("org.bluez"),
-        BLUEZ_ADAPTER_PATH,
+        adapter.as_str(),
         Some("org.bluez.LEAdvertisingManager1"),
         "RegisterAdvertisement",
         &(adv_path, &empty_opts),
     )
     .await?;
-    Ok(())
+    Ok(adapter)
 }
 
 #[cfg(target_os = "linux")]

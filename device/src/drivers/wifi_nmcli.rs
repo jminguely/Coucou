@@ -60,7 +60,9 @@ pub fn parse_nmcli_wifi_24ghz(output: &str) -> Vec<WifiNetworkInfo> {
 /// Maps raw `nmcli dev wifi connect` stderr into a calm plain-French error message.
 pub fn humanize_nmcli_error(stderr: &str) -> String {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("secrets were required")
+    if lower.contains("not authorized") || lower.contains("permission denied") {
+        "Autorisation réseau manquante sur la boîte (polkit).".into()
+    } else if lower.contains("secrets were required")
         || lower.contains("no secrets")
         || lower.contains("802-11-wireless-security")
         || lower.contains("wrong password")
@@ -113,15 +115,72 @@ pub fn scan_wifi_24ghz_linux() -> Vec<WifiNetworkInfo> {
 #[cfg(target_os = "linux")]
 pub fn connect_wifi_linux(ssid: &str, passphrase: &str) -> Result<(), String> {
     use std::process::Command;
-    let out = Command::new("nmcli")
-        .args(["dev", "wifi", "connect", ssid, "password", passphrase])
+
+    // Cleanly replace any prior `coucou-wifi` profile with explicit `wpa-psk`
+    // (avoids NetworkManager `802-11-wireless-security.key-mgmt: property is missing`
+    // when a `preconfigured` Pi Imager profile already exists for the same SSID).
+    let _ = Command::new("nmcli")
+        .args(["connection", "delete", "coucou-wifi"])
+        .output();
+
+    let add = Command::new("nmcli")
+        .args([
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "ifname",
+            "wlan0",
+            "con-name",
+            "coucou-wifi",
+            "ssid",
+            ssid,
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            passphrase,
+        ])
         .output()
         .map_err(|_| "Service Wi-Fi indisponible sur la boîte.".to_string())?;
-    if out.status.success() {
+    if !add.status.success() {
+        let add_err = String::from_utf8_lossy(&add.stderr).trim().to_string();
+        eprintln!("  [WIFI] nmcli connection add stderr: {add_err}");
+        return Err(humanize_nmcli_error(&add_err));
+    }
+
+    let up = Command::new("nmcli")
+        .args(["-w", "20", "connection", "up", "coucou-wifi"])
+        .output()
+        .map_err(|_| "Service Wi-Fi indisponible sur la boîte.".to_string())?;
+    if up.status.success() {
         Ok(())
     } else {
-        Err(humanize_nmcli_error(&String::from_utf8_lossy(&out.stderr)))
+        let up_err = String::from_utf8_lossy(&up.stderr).trim().to_string();
+        eprintln!("  [WIFI] nmcli connection up stderr: {up_err}");
+        Err(humanize_nmcli_error(&up_err))
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_wifi_ssid_linux() -> Option<String> {
+    use std::process::Command;
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(ssid) = line.strip_prefix("yes:") {
+            let trimmed = ssid.trim();
+            if !trimmed.is_empty() && trimmed != "--" {
+                return Some(trimmed.replace("\\:", ":"));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]

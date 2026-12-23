@@ -141,7 +141,13 @@ pub enum BleCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BleResponse {
-    WifiList(Vec<WifiNetworkInfo>),
+    WifiList {
+        #[serde(default)]
+        current_ssid: Option<String>,
+        #[serde(default)]
+        is_online: bool,
+        networks: Vec<WifiNetworkInfo>,
+    },
     WifiConnected { ssid: String },
     WifiError { reason: String },
     AdminEnrolled {

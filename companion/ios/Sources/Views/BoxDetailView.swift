@@ -8,7 +8,7 @@ import UIKit
 /// 3-step NFC photo card wizard, invite QR/link sheet, and guided Wi-Fi reconfiguration.
 struct BoxDetailView: View {
     @Bindable var store: CoucouAppStore
-    @Binding var box: ManagedCoucouBox
+    let boxID: UUID
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedContactForNfc: FamilyContactItem?
@@ -16,185 +16,205 @@ struct BoxDetailView: View {
     @State private var showWifiSheet = false
     @State private var showDeleteConfirm = false
 
-    var body: some View {
-        List {
-            Section {
-                HStack(spacing: 14) {
-                    CoucouHaloAvatar(name: box.name, color: .ciel, size: 54)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(box.name)
-                            .font(.title3.bold())
-                            .fontDesign(.rounded)
-                            .foregroundStyle(CoucouTheme.inkPrimary)
-                        Label(
-                            box.isOnline ? "Connectée • \(box.wifiSsid)" : "Hors ligne",
-                            systemImage: box.isOnline ? "checkmark.circle.fill" : "wifi.slash"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(box.isOnline ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
-                    }
-                }
-                .padding(.vertical, 6)
-            }
-            .listRowBackground(CoucouTheme.surface)
+    private var box: ManagedCoucouBox? {
+        store.managedBoxes.first(where: { $0.id == boxID })
+    }
 
-            Section("Contacts et cartes photo NFC") {
-                ForEach(box.contacts) { contact in
-                    Button {
-                        selectedContactForNfc = contact
-                    } label: {
-                        HStack(spacing: 12) {
-                            CoucouHaloAvatar(name: contact.name, color: contact.color, size: 42)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(contact.name)
-                                    .font(.headline)
+    private var maxVolumeBinding: Binding<Double> {
+        Binding(
+            get: { box?.maxVolumePct ?? 75 },
+            set: { newVal in
+                if let idx = store.managedBoxes.firstIndex(where: { $0.id == boxID }) {
+                    store.managedBoxes[idx].maxVolumePct = newVal
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        Group {
+            if let box {
+                List {
+                    Section {
+                        HStack(spacing: 14) {
+                            CoucouHaloAvatar(name: box.name, color: .ciel, size: 54)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(box.name)
+                                    .font(.title3.bold())
                                     .fontDesign(.rounded)
                                     .foregroundStyle(CoucouTheme.inkPrimary)
-                                Text(contact.hasNfcCard ? "Carte photo prête • \(contact.color.frenchName)" : "Pas encore de carte photo")
-                                    .font(.footnote)
-                                    .foregroundStyle(contact.hasNfcCard ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
+                                Label(
+                                    box.isOnline ? "Connectée • \(box.wifiSsid)" : "Hors ligne",
+                                    systemImage: box.isOnline ? "checkmark.circle.fill" : "wifi.slash"
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(box.isOnline ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
                             }
-                            Spacer()
-                            Image(systemName: contact.hasNfcCard ? "checkmark.circle.fill" : "plus.circle.fill")
-                                .foregroundStyle(contact.hasNfcCard ? CoucouTheme.statusOnline : CoucouTheme.talkRedGlyph)
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
                     }
                     .listRowBackground(CoucouTheme.surface)
-                }
 
-                Button {
-                    showInviteSheet = true
-                } label: {
-                    Label("Inviter un proche ou un autre parent", systemImage: "person.badge.plus")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(CoucouTheme.talkRedGlyph)
-                }
-                .listRowBackground(CoucouTheme.surface)
-            }
-
-            Section("Volume et heures calmes") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Volume maximum")
-                            .foregroundStyle(CoucouTheme.inkPrimary)
-                        Spacer()
-                        Text("\(Int(box.maxVolumePct)) %")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(CoucouTheme.inkSecondary)
-                    }
-                    Slider(value: $box.maxVolumePct, in: 20...100, step: 5) { editing in
-                        if !editing {
-                            if let port = box.simPort {
-                                #if DEBUG && targetEnvironment(simulator)
-                                Task {
-                                    await SimBoxBridgeClient.updateSettings(
-                                        port: port,
-                                        maxVolumePct: Int(box.maxVolumePct),
-                                        quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
-                                        quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
-                                    )
+                    Section("Contacts et cartes photo NFC") {
+                        ForEach(box.contacts) { contact in
+                            Button {
+                                selectedContactForNfc = contact
+                            } label: {
+                                HStack(spacing: 12) {
+                                    CoucouHaloAvatar(name: contact.name, color: contact.color, size: 42)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(contact.name)
+                                            .font(.headline)
+                                            .fontDesign(.rounded)
+                                            .foregroundStyle(CoucouTheme.inkPrimary)
+                                        Text(contact.hasNfcCard ? "Carte photo prête • \(contact.color.frenchName)" : "Pas encore de carte photo")
+                                            .font(.footnote)
+                                            .foregroundStyle(contact.hasNfcCard ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
+                                    }
+                                    Spacer()
+                                    Image(systemName: contact.hasNfcCard ? "checkmark.circle.fill" : "plus.circle.fill")
+                                        .foregroundStyle(contact.hasNfcCard ? CoucouTheme.statusOnline : CoucouTheme.talkRedGlyph)
                                 }
-                                #else
-                                _ = port
-                                #endif
+                                .padding(.vertical, 4)
+                            }
+                            .listRowBackground(CoucouTheme.surface)
+                        }
+
+                        Button {
+                            showInviteSheet = true
+                        } label: {
+                            Label("Inviter un proche ou un autre parent", systemImage: "person.badge.plus")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+                    }
+
+                    Section("Volume et heures calmes") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Volume maximum")
+                                    .foregroundStyle(CoucouTheme.inkPrimary)
+                                Spacer()
+                                Text("\(Int(box.maxVolumePct)) %")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                            }
+                            Slider(value: maxVolumeBinding, in: 20...100, step: 5) { editing in
+                                if !editing {
+                                    if let port = box.simPort {
+                                        #if DEBUG && targetEnvironment(simulator)
+                                        Task {
+                                            await SimBoxBridgeClient.updateSettings(
+                                                port: port,
+                                                maxVolumePct: Int(box.maxVolumePct),
+                                                quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
+                                                quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
+                                            )
+                                        }
+                                        #else
+                                        _ = port
+                                        #endif
+                                    } else {
+                                        Task { await store.saveRealBoxSettings(boxID: boxID) }
+                                    }
+                                }
+                            }
+                            .tint(CoucouTheme.listenGreenFill)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        HStack {
+                            Label("Heures calmes", systemImage: "moon.fill")
+                                .foregroundStyle(CoucouTheme.statusQuiet)
+                            Spacer()
+                            Text("\(String(format: "%02d:%02d", box.quietStartHour, box.quietStartMinute)) – \(String(format: "%02d:%02d", box.quietEndHour, box.quietEndMinute))")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+                    }
+
+                    Section("Connexion") {
+                        Button {
+                            showWifiSheet = true
+                        } label: {
+                            Label("Changer de réseau Wi-Fi", systemImage: "wifi")
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            showDeleteConfirm = true
+                        } label: {
+                            Label("Supprimer cette boîte de l’app", systemImage: "trash")
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+                    } footer: {
+                        Text("Retire cette boîte et sa conversation locale de votre téléphone.")
+                    }
+                }
+                .scrollContentBackground(.hidden)
+                .background(CoucouTheme.canvas)
+                .confirmationDialog(
+                    "Supprimer « \(box.name) » ?",
+                    isPresented: $showDeleteConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Supprimer", role: .destructive) {
+                        dismiss()
+                        store.removeBox(boxID: boxID)
+                    }
+                    Button("Annuler", role: .cancel) {}
+                } message: {
+                    Text("Vous pourrez la ré-appairer à tout moment avec un nouveau lien ou QR d’invitation.")
+                }
+                .sheet(item: $selectedContactForNfc) { contact in
+                    NfcCardPairingSheet(
+                        store: store,
+                        boxID: boxID,
+                        boxName: box.name,
+                        simPort: box.simPort,
+                        contact: contact
+                    ) { chosenColor, cardUid in
+                        store.pairNfcCard(boxID: boxID, contactID: contact.id, color: chosenColor, cardUid: cardUid)
+                        Task {
+                            if box.simPort != nil {
+                                await store.syncSimulatedBoxes()
                             } else {
-                                Task { await store.saveRealBoxSettings(boxID: box.id) }
+                                await store.refreshRealBoxState(boxID: boxID)
                             }
                         }
                     }
-                    .tint(CoucouTheme.listenGreenFill)
                 }
-                .listRowBackground(CoucouTheme.surface)
-
-                HStack {
-                    Label("Heures calmes", systemImage: "moon.fill")
-                        .foregroundStyle(CoucouTheme.statusQuiet)
-                    Spacer()
-                    Text("\(String(format: "%02d:%02d", box.quietStartHour, box.quietStartMinute)) – \(String(format: "%02d:%02d", box.quietEndHour, box.quietEndMinute))")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-                }
-                .listRowBackground(CoucouTheme.surface)
-            }
-
-            Section("Connexion") {
-                Button {
-                    showWifiSheet = true
-                } label: {
-                    Label("Changer de réseau Wi-Fi", systemImage: "wifi")
-                        .foregroundStyle(CoucouTheme.inkPrimary)
-                }
-                .listRowBackground(CoucouTheme.surface)
-            }
-
-            Section {
-                Button(role: .destructive) {
-                    showDeleteConfirm = true
-                } label: {
-                    Label("Supprimer cette boîte de l’app", systemImage: "trash")
-                }
-                .listRowBackground(CoucouTheme.surface)
-            } footer: {
-                Text("Retire cette boîte et sa conversation locale de votre téléphone.")
-            }
-        }
-        .confirmationDialog(
-            "Supprimer « \(box.name) » ?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Supprimer", role: .destructive) {
-                let idToDelete = box.id
-                dismiss()
-                store.removeBox(boxID: idToDelete)
-            }
-            Button("Annuler", role: .cancel) {}
-        } message: {
-            Text("Vous pourrez la ré-appairer à tout moment avec un nouveau lien ou QR d’invitation.")
-        }
-        .scrollContentBackground(.hidden)
-        .background(CoucouTheme.canvas)
-        .navigationTitle(box.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $selectedContactForNfc) { contact in
-            NfcCardPairingSheet(
-                store: store,
-                boxID: box.id,
-                boxName: box.name,
-                simPort: box.simPort,
-                contact: contact
-            ) { chosenColor, cardUid in
-                store.pairNfcCard(boxID: box.id, contactID: contact.id, color: chosenColor, cardUid: cardUid)
-                Task {
+                .refreshable {
                     if box.simPort != nil {
                         await store.syncSimulatedBoxes()
                     } else {
-                        await store.refreshRealBoxState(boxID: box.id)
+                        await store.refreshRealBoxState(boxID: boxID)
                     }
                 }
-            }
-        }
-        .refreshable {
-            if box.simPort != nil {
-                await store.syncSimulatedBoxes()
+                .task {
+                    if box.simPort != nil {
+                        await store.syncSimulatedBoxes()
+                    } else {
+                        await store.refreshRealBoxState(boxID: boxID)
+                    }
+                }
+                .sheet(isPresented: $showInviteSheet) {
+                    InviteRelativeSheet(store: store, boxID: boxID, boxName: box.name, isSimulated: box.simPort != nil)
+                }
+                .sheet(isPresented: $showWifiSheet) {
+                    ChangeWifiSheet(boxName: box.name)
+                }
             } else {
-                await store.refreshRealBoxState(boxID: box.id)
+                CoucouTheme.canvas.ignoresSafeArea()
             }
         }
-        .task {
-            if box.simPort != nil {
-                await store.syncSimulatedBoxes()
-            } else {
-                await store.refreshRealBoxState(boxID: box.id)
-            }
-        }
-        .sheet(isPresented: $showInviteSheet) {
-            InviteRelativeSheet(store: store, boxID: box.id, boxName: box.name, isSimulated: box.simPort != nil)
-        }
-        .sheet(isPresented: $showWifiSheet) {
-            ChangeWifiSheet(boxName: box.name)
-        }
+        .navigationTitle(box?.name ?? "Boîte")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

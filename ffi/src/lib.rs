@@ -1289,18 +1289,22 @@ fn handle_ble_cmd_internal(inner: &Arc<Mutex<SimBoxInner>>, raw_frame: &[u8]) ->
     let response = match cmd {
         BleCommand::ScanWifi => {
             guard.push_log("BLE: Scan Wi-Fi 2,4 GHz demandé");
-            BleResponse::WifiList(vec![
-                WifiNetworkInfo {
-                    ssid: "Maison-Famille-2.4G".into(),
-                    rssi_dbm: -42,
-                    secured: true,
-                },
-                WifiNetworkInfo {
-                    ssid: "Livebox-Salon".into(),
-                    rssi_dbm: -61,
-                    secured: true,
-                },
-            ])
+            BleResponse::WifiList {
+                current_ssid: guard.wifi_ssid.clone(),
+                is_online: guard.wifi_online && guard.wifi_ssid.is_some(),
+                networks: vec![
+                    WifiNetworkInfo {
+                        ssid: "Maison-Famille-2.4G".into(),
+                        rssi_dbm: -42,
+                        secured: true,
+                    },
+                    WifiNetworkInfo {
+                        ssid: "Livebox-Salon".into(),
+                        rssi_dbm: -61,
+                        secured: true,
+                    },
+                ],
+            }
         }
         BleCommand::ConfigureWifi { ssid, passphrase } => {
             if passphrase.len() < 8 {
@@ -1853,6 +1857,13 @@ pub struct FfiBleEnrolledBox {
     pub box_iroh_addr_json: String,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWifiScanResult {
+    pub current_ssid: Option<String>,
+    pub is_online: bool,
+    pub networks: Vec<FfiWifiNetwork>,
+}
+
 #[derive(uniffi::Object)]
 pub struct CoucouBleClientSession {
     ble_name: String,
@@ -1903,20 +1914,28 @@ impl CoucouBleClientSession {
         Ok(sess.encrypt_payload(&BleCommand::ScanWifi)?)
     }
 
-    pub fn decrypt_wifi_list(&self, reply: Vec<u8>) -> Result<Vec<FfiWifiNetwork>, FfiError> {
+    pub fn decrypt_wifi_scan(&self, reply: Vec<u8>) -> Result<FfiWifiScanResult, FfiError> {
         let mut sess = self.session.lock().map_err(|_| FfiError::Internal {
             message: "ble session mutex poisoned".into(),
         })?;
         let resp: BleResponse = sess.decrypt_payload(&reply)?;
         match resp {
-            BleResponse::WifiList(nets) => Ok(nets
-                .into_iter()
-                .map(|n| FfiWifiNetwork {
-                    ssid: n.ssid,
-                    rssi_dbm: n.rssi_dbm,
-                    secured: n.secured,
-                })
-                .collect()),
+            BleResponse::WifiList {
+                current_ssid,
+                is_online,
+                networks,
+            } => Ok(FfiWifiScanResult {
+                current_ssid,
+                is_online,
+                networks: networks
+                    .into_iter()
+                    .map(|n| FfiWifiNetwork {
+                        ssid: n.ssid,
+                        rssi_dbm: n.rssi_dbm,
+                        secured: n.secured,
+                    })
+                    .collect(),
+            }),
             BleResponse::Error(message) => Err(FfiError::Protocol { message }),
             other => Err(FfiError::Protocol {
                 message: format!("unexpected wifi scan response: {other:?}"),
@@ -2079,6 +2098,7 @@ fn state_label(state: &BoxState) -> String {
         BoxState::Idle => "En veille".into(),
         BoxState::BleOnboarding { .. } => "Mode réglage BLE".into(),
         BoxState::CardSelected { .. } => "Carte sélectionnée".into(),
+        BoxState::UnknownCard { .. } => "Carte NFC non associée".into(),
         BoxState::Recording { .. } => "Enregistrement…".into(),
         BoxState::QuickReplyWindow { .. } => "Réponse rapide (15 s)".into(),
         BoxState::NfcPairingMode { .. } => "Appairage carte NFC…".into(),
