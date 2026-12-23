@@ -93,6 +93,31 @@ chmod 0644 /etc/polkit-1/rules.d/50-coucou-wifi.rules
 systemctl restart polkit 2>/dev/null || true
 mkdir -p /etc/NetworkManager/conf.d
 printf '[connection]\nwifi.powersave = 2\n' >/etc/NetworkManager/conf.d/coucou-wifi-powersave.conf
+
+# Ensure Bluetooth powers on automatically and neither wlan0 nor hci0 is rfkill-blocked on zero-config prod SDs
+if [[ -f /etc/bluetooth/main.conf ]]; then
+    sed -i -E 's/^#?[[:space:]]*AutoEnable[[:space:]]*=.*/AutoEnable=true/' /etc/bluetooth/main.conf
+fi
+systemctl enable bluetooth.service || true
+
+cat >/etc/systemd/system/coucou-radio-init.service <<'EOF'
+[Unit]
+Description=Coucou Unblock Wi-Fi & Bluetooth Radios (Zero-Config Out-of-the-Box)
+Before=bluetooth.target bluetooth.service NetworkManager.service coucou-device.service
+DefaultDependencies=no
+After=local-fs.target systemd-rfkill.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/sbin/rfkill unblock all
+ExecStart=-/usr/sbin/iw reg set CH
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target bluetooth.target
+EOF
+systemctl enable coucou-radio-init.service || true
+
 install -m 0644 "$(dirname "$0")/coucou-device.service" /etc/systemd/system/coucou-device.service
 systemctl daemon-reload
 systemctl enable coucou-device.service

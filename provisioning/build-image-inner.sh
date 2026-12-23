@@ -153,6 +153,7 @@ UNIT
 systemctl enable coucou-firstboot.service
 
 if [[ "$PROFILE" == "prod" ]]; then
+    systemctl disable userconfig.service || true
     touch /etc/coucou-enable-overlayfs
 fi
 
@@ -162,6 +163,14 @@ rm -rf /var/lib/apt/lists/* /data/db/* /data/blobs/inbox/* /data/blobs/outbox/* 
 chown -R coucou:coucou /data
 chmod 0700 /data/identity
 '
+
+# Strip RPi OS default rootfs `resize` (we expand p3 /data instead) & set default Wi-Fi regulatory domain
+if [[ -f "$MNT/boot/firmware/cmdline.txt" ]]; then
+    sed -i -E 's/[[:space:]]+resize([[:space:]]|$)/\1/g' "$MNT/boot/firmware/cmdline.txt"
+    if ! grep -q "cfg80211.ieee80211_regdom=" "$MNT/boot/firmware/cmdline.txt"; then
+        sed -i 's/$/ cfg80211.ieee80211_regdom=CH/' "$MNT/boot/firmware/cmdline.txt"
+    fi
+fi
 
 # Restore original resolv.conf
 rm -f "$MNT/etc/resolv.conf"

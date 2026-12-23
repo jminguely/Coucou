@@ -712,7 +712,8 @@ async fn find_bluez_adapter(conn: &Connection) -> Result<String, zbus::Error> {
 async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zbus::Error> {
     let adapter = find_bluez_adapter(conn).await?;
 
-    let _ = conn
+    // 1. Power on BCM43438 adapter & set human-friendly Scan Response alias (`Coucou-XXXX`)
+    if let Err(e) = conn
         .call_method(
             Some("org.bluez"),
             adapter.as_str(),
@@ -720,8 +721,15 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zb
             "Set",
             &("org.bluez.Adapter1", "Powered", Value::Bool(true)),
         )
-        .await;
-    let _ = conn
+        .await
+    {
+        eprintln!("coucou-ble: warning setting Adapter1.Powered=true on {adapter}: {e}");
+    } else {
+        // Give BCM43438 HCI power-up time to settle before registering LE advertisement
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    if let Err(e) = conn
         .call_method(
             Some("org.bluez"),
             adapter.as_str(),
@@ -729,20 +737,39 @@ async fn start_bluez_ble(conn: &Connection, ble_name: &str) -> Result<String, zb
             "Set",
             &("org.bluez.Adapter1", "Alias", Value::from(ble_name)),
         )
-        .await;
+        .await
+    {
+        eprintln!("coucou-ble: warning setting Adapter1.Alias on {adapter}: {e}");
+    }
 
+    // 2. Register GATT Application (tolerate AlreadyExists from a previous partial attempt)
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let app_path = ObjectPath::from_static_str_unchecked(BLE_APP_ROOT);
-    conn.call_method(
-        Some("org.bluez"),
-        adapter.as_str(),
-        Some("org.bluez.GattManager1"),
-        "RegisterApplication",
-        &(app_path, &empty_opts),
-    )
-    .await?;
+    if let Err(e) = conn
+        .call_method(
+            Some("org.bluez"),
+            adapter.as_str(),
+            Some("org.bluez.GattManager1"),
+            "RegisterApplication",
+            &(app_path, &empty_opts),
+        )
+        .await
+        && !e.to_string().contains("AlreadyExists")
+    {
+        return Err(e);
+    }
 
+    // 3. Register LE Peripheral Advertisement (clean any stale registration first)
     let adv_path = ObjectPath::from_static_str_unchecked(BLE_ADV_PATH);
+    let _ = conn
+        .call_method(
+            Some("org.bluez"),
+            adapter.as_str(),
+            Some("org.bluez.LEAdvertisingManager1"),
+            "UnregisterAdvertisement",
+            &(adv_path.clone(),),
+        )
+        .await;
     conn.call_method(
         Some("org.bluez"),
         adapter.as_str(),

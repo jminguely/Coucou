@@ -1,7 +1,7 @@
 [Unit]
 Description=Coucou Voice Messaging Box Daemon
-After=network-online.target sound.target bluetooth.target data.mount
-Wants=network-online.target
+After=network-online.target sound.target bluetooth.target bluetooth.service data.mount
+Wants=network-online.target bluetooth.target bluetooth.service
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -12,7 +12,7 @@ Group=coucou
 SupplementaryGroups=gpio i2c spi audio bluetooth
 ExecStartPre=/data/app/current/coucou-device --ota-guard /data/app
 ExecStart=/data/app/current/coucou-device --data-dir /data
-Restart=on-failure
+Restart=always
 RestartSec=3
 WatchdogSec=30
 
