@@ -123,6 +123,13 @@ pub fn wipe_user_data_for_factory_reset(data_dir: &Path) -> Result<()> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Also clear saved NetworkManager Wi-Fi profile via polkit on physical factory reset
+        let _ = std::process::Command::new("nmcli")
+            .args(["connection", "delete", "coucou-wifi"])
+            .output();
+    }
     Ok(())
 }
 

@@ -106,9 +106,15 @@ bash /tmp/provisioning/setup-pi3b.sh
 install -m 0755 -o coucou -g coucou /tmp/coucou-device /data/app/slot_a/coucou-device
 ln -sfn slot_a /data/app/current
 
-# Mount dedicated /data partition with power-cut-friendly options
+# Mount dedicated /data partition with power-cut-friendly options & persist NetworkManager Wi-Fi profiles on /data
+mkdir -p /data/wifi/system-connections
+chown root:root /data/wifi/system-connections
+chmod 0700 /data/wifi/system-connections
 if ! grep -q "LABEL=coucou-data" /etc/fstab; then
     echo "LABEL=coucou-data /data ext4 defaults,noatime,nodiratime,commit=5,nofail 0 2" >> /etc/fstab
+fi
+if ! grep -q "/etc/NetworkManager/system-connections" /etc/fstab; then
+    echo "/data/wifi/system-connections /etc/NetworkManager/system-connections none bind,nofail,x-systemd.requires-mounts-for=/data 0 0" >> /etc/fstab
 fi
 
 # First-boot oneshot: expand p3 (/data) to fill entire SD card, then enable read-only OverlayFS on prod!
@@ -161,7 +167,8 @@ fi
 apt-get clean
 rm -rf /var/lib/apt/lists/* /data/db/* /data/blobs/inbox/* /data/blobs/outbox/* /data/blobs/labels/* /data/identity/* /tmp/provisioning /tmp/coucou-device
 chown -R coucou:coucou /data
-chmod 0700 /data/identity
+chown root:root /data/wifi/system-connections
+chmod 0700 /data/identity /data/wifi/system-connections
 '
 
 # Strip RPi OS default rootfs `resize` (we expand p3 /data instead) & set default Wi-Fi regulatory domain

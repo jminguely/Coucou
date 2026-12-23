@@ -94,10 +94,19 @@ systemctl restart polkit 2>/dev/null || true
 mkdir -p /etc/NetworkManager/conf.d
 printf '[connection]\nwifi.powersave = 2\n' >/etc/NetworkManager/conf.d/coucou-wifi-powersave.conf
 
-# Ensure Bluetooth powers on automatically and neither wlan0 nor hci0 is rfkill-blocked on zero-config prod SDs
+# Ensure Bluetooth powers on automatically and neither wlan0 nor hci0 is disabled/rfkill-blocked on zero-config prod SDs
 if [[ -f /etc/bluetooth/main.conf ]]; then
     sed -i -E 's/^#?[[:space:]]*AutoEnable[[:space:]]*=.*/AutoEnable=true/' /etc/bluetooth/main.conf
 fi
+mkdir -p /var/lib/NetworkManager
+if [[ -f /var/lib/NetworkManager/NetworkManager.state ]]; then
+    sed -i -E 's/^WirelessEnabled=.*/WirelessEnabled=true/' /var/lib/NetworkManager/NetworkManager.state
+else
+    printf '[main]\nWirelessEnabled=true\n' >/var/lib/NetworkManager/NetworkManager.state
+fi
+for f in /var/lib/systemd/rfkill/*:wlan; do
+    [[ -e "$f" ]] && echo 0 >"$f"
+done
 systemctl enable bluetooth.service || true
 
 cat >/etc/systemd/system/coucou-radio-init.service <<'EOF'

@@ -70,6 +70,8 @@ pub fn humanize_nmcli_error(stderr: &str) -> String {
         "Mot de passe Wi-Fi incorrect. Vérifiez-le et réessayez.".into()
     } else if lower.contains("no network with ssid") {
         "Réseau introuvable en 2,4 GHz. Vérifiez que votre box diffuse bien en 2,4 GHz.".into()
+    } else if lower.contains("wifi is disabled") || lower.contains("wireless is disabled") {
+        "Le Wi-Fi de la boîte est désactivé. Redémarrez la boîte et réessayez.".into()
     } else if lower.contains("timeout") {
         "La box met trop de temps à répondre. Rapprochez la boîte du routeur et réessayez.".into()
     } else {
@@ -100,25 +102,48 @@ fn split_nmcli_escaped(line: &str) -> Vec<String> {
 #[cfg(target_os = "linux")]
 pub fn scan_wifi_24ghz_linux() -> Vec<WifiNetworkInfo> {
     use std::process::Command;
-    let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "SSID,SIGNAL,SECURITY,FREQ", "dev", "wifi", "list", "--rescan", "yes"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    use std::time::Duration;
+
+    // Ensure NetworkManager software Wi-Fi switch is ON (defense-in-depth on fresh SDs)
+    let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
+
+    for attempt in 0..2 {
+        let Ok(out) = Command::new("nmcli")
+            .args([
+                "-t",
+                "-f",
+                "SSID,SIGNAL,SECURITY,FREQ",
+                "dev",
+                "wifi",
+                "list",
+                "--rescan",
+                if attempt == 0 { "yes" } else { "auto" },
+            ])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if out.status.success() {
+            let nets = parse_nmcli_wifi_24ghz(&String::from_utf8_lossy(&out.stdout));
+            if !nets.is_empty() || attempt == 1 {
+                return nets;
+            }
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("  [WIFI] nmcli scan stderr (attempt {}): {}", attempt + 1, err.trim());
+        }
+        std::thread::sleep(Duration::from_millis(1500));
     }
-    parse_nmcli_wifi_24ghz(&String::from_utf8_lossy(&out.stdout))
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
 pub fn connect_wifi_linux(ssid: &str, passphrase: &str) -> Result<(), String> {
     use std::process::Command;
 
-    // Cleanly replace any prior `coucou-wifi` profile with explicit `wpa-psk`
-    // (avoids NetworkManager `802-11-wireless-security.key-mgmt: property is missing`
-    // when a `preconfigured` Pi Imager profile already exists for the same SSID).
+    let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
+
+    // Cleanly replace any prior `coucou-wifi` profile with explicit `wpa-psk` + `autoconnect yes`
     let _ = Command::new("nmcli")
         .args(["connection", "delete", "coucou-wifi"])
         .output();
@@ -133,6 +158,8 @@ pub fn connect_wifi_linux(ssid: &str, passphrase: &str) -> Result<(), String> {
             "wlan0",
             "con-name",
             "coucou-wifi",
+            "autoconnect",
+            "yes",
             "ssid",
             ssid,
             "wifi-sec.key-mgmt",
