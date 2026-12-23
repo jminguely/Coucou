@@ -1,20 +1,24 @@
 import Foundation
 import Observation
 
-extension FfiError: @retroactive LocalizedError {
-    public var errorDescription: String? {
-        switch self {
-        case .Crypto(let message),
-             .Protocol(let message),
-             .Unauthorized(let message),
-             .Forbidden(let message),
-             .Storage(let message),
-             .Transport(let message),
-             .Internal(let message):
-            return message
-        case .RateLimited(let retryAfterSecs):
-            return "Trop d’essais — réessayez dans \(retryAfterSecs) s."
+extension Error {
+    /// Extracts plain-French messages from Rust `FfiError` instead of UniFFI's default `String(reflecting:)`.
+    public var coucouFriendlyMessage: String {
+        if let ffi = self as? FfiError {
+            switch ffi {
+            case .Crypto(let message),
+                 .Protocol(let message),
+                 .Unauthorized(let message),
+                 .Forbidden(let message),
+                 .Storage(let message),
+                 .Transport(let message),
+                 .Internal(let message):
+                return message
+            case .RateLimited(let retryAfterSecs):
+                return "Trop d’essais — réessayez dans \(retryAfterSecs) s."
+            }
         }
+        return localizedDescription
     }
 }
 

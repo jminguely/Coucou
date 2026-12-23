@@ -194,11 +194,15 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
     }
 
     private func beginScanIfPoweredOn(_ central: CBCentralManager) {
+        #if DEBUG
         print("[CoucouBLE] central state=\(central.state.rawValue) isScanning=\(isScanning)")
+        #endif
         switch central.state {
         case .poweredOn:
             if isScanning {
+                #if DEBUG
                 print("[CoucouBLE] scanning for service \(CoucouBleUUIDs.service.uuidString)…")
+                #endif
                 central.scanForPeripherals(
                     withServices: [CoucouBleUUIDs.service],
                     options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -242,7 +246,9 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
             ?? (fallbackName?.isEmpty == false ? fallbackName : nil)
             ?? "Boîte Coucou"
         let rssiInt = RSSI.intValue == 127 ? -90 : RSSI.intValue
+        #if DEBUG
         print("[CoucouBLE] discovered '\(displayName)' id=\(peripheral.identifier) rssi=\(rssiInt) adv=\(advertisementData)")
+        #endif
 
         discoveredPeripherals[peripheral.identifier] = peripheral
         discoveredBoxes[peripheral.identifier] = DiscoveredCoucouBox(

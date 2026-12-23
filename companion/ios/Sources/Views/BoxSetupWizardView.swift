@@ -534,7 +534,7 @@ struct BoxSetupWizardView: View {
             await transport.disconnect()
             bleTransport = nil
             bleSession = nil
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 
@@ -576,7 +576,7 @@ struct BoxSetupWizardView: View {
                     if !Task.isCancelled {
                         isWaitingGreenConfirm = false
                         statusText = nil
-                        errorMessage = error.localizedDescription
+                        errorMessage = error.coucouFriendlyMessage
                         await transport.disconnect()
                         bleTransport = nil
                         bleSession = nil
@@ -613,7 +613,7 @@ struct BoxSetupWizardView: View {
             }
             step = 3
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 
@@ -670,7 +670,7 @@ struct BoxSetupWizardView: View {
                 boxName = res.box_name
                 step = 4
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = error.coucouFriendlyMessage
             }
             return
         }
@@ -700,7 +700,7 @@ struct BoxSetupWizardView: View {
                 step = 4
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 
@@ -764,7 +764,7 @@ struct BoxSetupWizardView: View {
             enrolledRealBoxID = boxID
             step = 5
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 
