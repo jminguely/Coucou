@@ -98,7 +98,7 @@ Le projet utilise directement le pipeline Helvet configuré pour Team **`7Q735N7
    ```bash
    make release-ios-check
    ```
-3. **Export Compliance (`ITSAppUsesNonExemptEncryption = YES`) :** lors du premier upload TestFlight, App Store Connect te demandera de confirmer le chiffrement — indique que l’app utilise uniquement du chiffrement standard open-source / échange privé de bout en bout (selon ton statut France/Suisse/US BIS, généralement exempté ou auto-déclaration annuelle standard).
+3. **Export Compliance (`ITSAppUsesNonExemptEncryption = NO`) :** configuré pour éviter le blocage de conformité à chaque upload TestFlight privé familial (aligné avec les autres apps Helvet).
 4. Crée un groupe TestFlight **« Famille »** et ajoute les e-mails Apple ID des parents, grands-parents, oncles et tantes.
 
 ### Publier une nouvelle build TestFlight
