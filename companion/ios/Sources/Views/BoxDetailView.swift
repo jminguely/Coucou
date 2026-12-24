@@ -15,6 +15,8 @@ struct BoxDetailView: View {
     @State private var showInviteSheet = false
     @State private var showWifiSheet = false
     @State private var showDeleteConfirm = false
+    @State private var showRenameAlert = false
+    @State private var draftBoxName = ""
 
     private var box: ManagedCoucouBox? {
         store.managedBoxes.first(where: { $0.id == boxID })
@@ -50,6 +52,17 @@ struct BoxDetailView: View {
                                 .font(.footnote)
                                 .foregroundStyle(box.isOnline ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
                             }
+                            Spacer(minLength: 0)
+                            Button {
+                                draftBoxName = box.name
+                                showRenameAlert = true
+                            } label: {
+                                Image(systemName: "pencil.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Renommer cette boîte")
                         }
                         .padding(.vertical, 6)
                     }
@@ -190,6 +203,16 @@ struct BoxDetailView: View {
                 }
                 .scrollContentBackground(.hidden)
                 .background(CoucouTheme.canvas)
+                .alert("Renommer la boîte", isPresented: $showRenameAlert) {
+                    TextField("Ex. Boîte de Léo", text: $draftBoxName)
+                    Button("Enregistrer") {
+                        let nameToSave = draftBoxName
+                        Task { _ = await store.renameBox(boxID: boxID, newName: nameToSave) }
+                    }
+                    Button("Annuler", role: .cancel) {}
+                } message: {
+                    Text("Ce nom sera synchronisé avec la boîte et affiché dans vos conversations.")
+                }
                 .confirmationDialog(
                     "Supprimer « \(box.name) » ?",
                     isPresented: $showDeleteConfirm,
@@ -488,7 +511,7 @@ private struct NfcCardPairingSheet: View {
             pairingError = "Délai écoulé (30 s). Fermez et réessayez en posant la carte sur l’anneau."
         } catch {
             waitingForBoxCard = false
-            pairingError = error.localizedDescription
+            pairingError = error.coucouFriendlyMessage
         }
     }
 }
@@ -528,27 +551,57 @@ private struct InviteRelativeSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(CoucouTheme.inkSecondary)
 
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     if isLoading {
-                        ProgressView()
-                            .frame(width: 170, height: 170)
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text("Connexion à \(boxName)…")
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        }
+                        .frame(minHeight: 170)
                     } else if let uri = inviteURI, let qrImg = Self.generateQRImage(from: uri) {
                         Image(uiImage: qrImg)
                             .interpolation(.none)
                             .resizable()
                             .scaledToFit()
                             .frame(width: 180, height: 180)
+                        Text("Invitation à usage unique valable 24 h")
+                            .font(.caption)
+                            .foregroundStyle(CoucouTheme.inkTertiary)
+                            .multilineTextAlignment(.center)
                     } else {
-                        Image(systemName: "qrcode")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 140, height: 140)
-                            .foregroundStyle(CoucouTheme.inkPrimary)
+                        VStack(spacing: 12) {
+                            Image(systemName: "powerplug.fill")
+                                .font(.title)
+                                .foregroundStyle(CoucouTheme.statusOffline)
+                                .frame(width: 56, height: 56)
+                                .background(CoucouTheme.statusOffline.opacity(0.14), in: Circle())
+                            Text("\(boxName) est éteinte ou hors ligne")
+                                .font(.headline)
+                                .fontDesign(.rounded)
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .multilineTextAlignment(.center)
+                            Text(errorMessage ?? "Par sécurité (zéro serveur cloud), la boîte doit être branchée sur secteur et connectée au Wi-Fi pour signer une nouvelle invitation.")
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                Task { await generateInvite() }
+                            } label: {
+                                Label("Réessayer", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(CoucouTheme.talkRedFill)
+                            .padding(.top, 4)
+                        }
+                        .padding(.vertical, 8)
                     }
-                    Text(errorMessage ?? "Invitation à usage unique valable 24 h")
-                        .font(.caption)
-                        .foregroundStyle(errorMessage == nil ? CoucouTheme.inkTertiary : CoucouTheme.talkRedGlyph)
-                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(24)
@@ -587,11 +640,12 @@ private struct InviteRelativeSheet: View {
             return
         }
         isLoading = true
+        inviteURI = nil
         defer { isLoading = false }
         do {
             inviteURI = try await store.createRealInvite(boxID: boxID, isAdmin: isCoParent)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 

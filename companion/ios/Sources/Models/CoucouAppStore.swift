@@ -100,6 +100,7 @@ public final class CoucouAppStore {
     private let peerAddrsKey = "coucou.peerIrohAddrs.v1"
     private let userNameKey = "coucou.userFirstName.v1"
     private let deletedPeersKey = "coucou.deletedPeerNodeIds.v1"
+    private let customBoxNamesKey = "coucou.customBoxNames.v1"
 
     public init() {
         restorePersistedProfileIfAny()
@@ -142,6 +143,16 @@ public final class CoucouAppStore {
         var set = loadDeletedPeerIds()
         set.remove(nodeIdHex)
         defaults.set(Array(set), forKey: deletedPeersKey)
+    }
+
+    private func loadCustomBoxNames() -> [String: String] {
+        (defaults.dictionary(forKey: customBoxNamesKey) as? [String: String]) ?? [:]
+    }
+
+    private func saveCustomBoxName(nodeIdHex: String, name: String) {
+        var map = loadCustomBoxNames()
+        map[nodeIdHex] = name
+        defaults.set(map, forKey: customBoxNamesKey)
     }
 
     /// Restores a previously onboarded real iPhone Rust client from Application Support.
@@ -265,13 +276,65 @@ public final class CoucouAppStore {
                     messages: existing?.messages ?? []
                 )
             }
+            if let peerHex = managedBoxes[bIdx].myPeerNodeIdHex {
+                saveCustomBoxName(nodeIdHex: peerHex, name: state.boxName)
+            }
             if let cIdx = conversations.firstIndex(where: { $0.id == boxID }) {
                 conversations[cIdx].name = state.boxName
                 conversations[cIdx].isOnline = true
             }
             lastSyncError = nil
         } catch {
-            lastSyncError = "Impossible de joindre la boîte : \(error.localizedDescription)"
+            managedBoxes[bIdx].isOnline = false
+            if let cIdx = conversations.firstIndex(where: { $0.id == boxID }) {
+                conversations[cIdx].isOnline = false
+            }
+            lastSyncError = "Impossible de joindre la boîte : \(error.coucouFriendlyMessage)"
+        }
+    }
+
+    /// Renames a managed Coucou box live on the Raspberry Pi 3B via `iroh` (`SetSettings`)
+    /// and updates both `Mes boîtes` and `Messages` immediately.
+    @discardableResult
+    public func renameBox(boxID: UUID, newName: String) async -> Bool {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }) else {
+            return false
+        }
+        managedBoxes[bIdx].name = trimmed
+        if let peerHex = managedBoxes[bIdx].myPeerNodeIdHex {
+            saveCustomBoxName(nodeIdHex: peerHex, name: trimmed)
+        }
+        if let cIdx = conversations.firstIndex(where: { $0.id == boxID }) {
+            conversations[cIdx].name = trimmed
+        }
+        if managedBoxes[bIdx].simPort != nil {
+            return true
+        }
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            return false
+        }
+        let box = managedBoxes[bIdx]
+        let vol = UInt8(clamping: Int(box.maxVolumePct))
+        let qStart = UInt16(box.quietStartHour * 60 + box.quietStartMinute)
+        let qEnd = UInt16(box.quietEndHour * 60 + box.quietEndMinute)
+        do {
+            try await Task.detached {
+                try client.adminSetSettings(
+                    boxIrohAddrJson: addrJson,
+                    boxName: trimmed,
+                    maxVolumePct: vol,
+                    quietStartMin: qStart,
+                    quietEndMin: qEnd
+                )
+            }.value
+            managedBoxes[bIdx].isOnline = true
+            return true
+        } catch {
+            managedBoxes[bIdx].isOnline = false
+            lastSyncError = "Nom enregistré sur cet iPhone (sera appliqué dès que la boîte sera en ligne)."
+            return false
         }
     }
 
@@ -338,13 +401,53 @@ public final class CoucouAppStore {
     }
 
     public func createRealInvite(boxID: UUID, isAdmin: Bool) async throws -> String {
+        let boxName = managedBoxes.first(where: { $0.id == boxID })?.name ?? "La boîte Coucou"
         guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
-            throw NSError(domain: "Coucou", code: 3, userInfo: [NSLocalizedDescriptionKey: "Boîte non joignable."])
+            throw NSError(
+                domain: "Coucou",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "\(boxName) est actuellement éteinte ou hors ligne."]
+            )
         }
         let role: FfiPeerRole = isAdmin ? .admin : .contact
-        return try await Task.detached {
-            try client.adminCreateInvite(boxIrohAddrJson: addrJson, role: role)
-        }.value
+        do {
+            let uri = try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask {
+                    try await Task.detached {
+                        try client.adminCreateInvite(boxIrohAddrJson: addrJson, role: role)
+                    }.value
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(8))
+                    throw NSError(
+                        domain: "Coucou",
+                        code: 408,
+                        userInfo: [NSLocalizedDescriptionKey: "\(boxName) ne répond pas. Vérifiez qu’elle est branchée sur secteur et connectée au Wi-Fi."]
+                    )
+                }
+                guard let first = try await group.next() else {
+                    throw NSError(domain: "Coucou", code: 408, userInfo: [NSLocalizedDescriptionKey: "\(boxName) ne répond pas."])
+                }
+                group.cancelAll()
+                return first
+            }
+            if let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }) {
+                managedBoxes[bIdx].isOnline = true
+            }
+            return uri
+        } catch {
+            if let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }) {
+                managedBoxes[bIdx].isOnline = false
+            }
+            if let cIdx = conversations.firstIndex(where: { $0.id == boxID }) {
+                conversations[cIdx].isOnline = false
+            }
+            throw NSError(
+                domain: "Coucou",
+                code: 408,
+                userInfo: [NSLocalizedDescriptionKey: "\(boxName) est actuellement éteinte ou hors ligne. Branchez-la sur secteur puis réessayez."]
+            )
+        }
     }
 
     /// Completely wipes local iPhone app data (SQLite, keys, sent audio, defaults) for a clean zero-terminal test run.
@@ -358,6 +461,7 @@ public final class CoucouAppStore {
         defaults.removeObject(forKey: peerAddrsKey)
         defaults.removeObject(forKey: userNameKey)
         defaults.removeObject(forKey: deletedPeersKey)
+        defaults.removeObject(forKey: customBoxNamesKey)
         let dir = URL(fileURLWithPath: dataDirectoryPath, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
     }
@@ -432,6 +536,7 @@ public final class CoucouAppStore {
     private func rebuildConversationsFromRust(client: CoucouCompanionClient, peers: [FfiPeerSummary]) {
         let addrMap = loadPeerAddrMap()
         let deleted = loadDeletedPeerIds()
+        let customNames = loadCustomBoxNames()
         var updated: [FamilyContactItem] = []
 
         for peer in peers where !deleted.contains(peer.nodeIdHex) {
@@ -471,15 +576,16 @@ public final class CoucouAppStore {
                 )
             }
 
+            let displayName = customNames[peer.nodeIdHex] ?? existing?.name ?? peer.displayName
             updated.append(
                 FamilyContactItem(
                     id: existing?.id ?? UUID(),
                     peerNodeIdHex: peer.nodeIdHex,
                     irohAddrJson: addrMap[peer.nodeIdHex] ?? existing?.irohAddrJson,
-                    name: peer.displayName,
+                    name: displayName,
                     isBox: peer.deviceKind == .box,
                     color: Self.swiftColor(from: peer.color),
-                    isOnline: true,
+                    isOnline: existing?.isOnline ?? true,
                     hasNfcCard: true,
                     cardUid: nil,
                     hasSpokenName: true,

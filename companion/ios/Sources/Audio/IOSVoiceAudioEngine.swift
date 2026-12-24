@@ -62,6 +62,7 @@ public final class IOSVoiceAudioEngine {
     private let sampleBuffer = AudioSampleBuffer()
     private var audioPlayer: AVAudioPlayer?
     private var playerDelegate: PlaybackDelegateBridge?
+    private var progressTimer: Timer?
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -139,8 +140,13 @@ public final class IOSVoiceAudioEngine {
         return sampleBuffer.finish()
     }
 
-    /// Plays 24 kHz mono Int16 PCM reliably over the iPhone loudspeaker via `AVAudioPlayer`.
-    public func play(pcm: [Int16], onFinished: (@MainActor () -> Void)? = nil) {
+    /// Plays 24 kHz mono Int16 PCM reliably over the iPhone loudspeaker via `AVAudioPlayer`,
+    /// reporting smooth real-time progress (`0.0 ... 1.0`) for animated waveform bars.
+    public func play(
+        pcm: [Int16],
+        onProgress: (@MainActor (Double) -> Void)? = nil,
+        onFinished: (@MainActor () -> Void)? = nil
+    ) {
         guard !pcm.isEmpty else {
             onFinished?()
             return
@@ -153,8 +159,11 @@ public final class IOSVoiceAudioEngine {
         do {
             let player = try AVAudioPlayer(data: wavData)
             let delegate = PlaybackDelegateBridge { [weak self] in
+                self?.progressTimer?.invalidate()
+                self?.progressTimer = nil
                 self?.audioPlayer = nil
                 self?.playerDelegate = nil
+                onProgress?(1.0)
                 onFinished?()
             }
             player.delegate = delegate
@@ -162,10 +171,22 @@ public final class IOSVoiceAudioEngine {
             player.prepareToPlay()
             audioPlayer = player
             playerDelegate = delegate
+            onProgress?(0.02)
             if !player.play() {
                 audioPlayer = nil
                 playerDelegate = nil
                 onFinished?()
+                return
+            }
+            if let onProgress {
+                let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let p = self?.audioPlayer, p.duration > 0 else { return }
+                        let frac = max(0.02, min(1.0, p.currentTime / p.duration))
+                        onProgress(frac)
+                    }
+                }
+                progressTimer = timer
             }
         } catch {
             onFinished?()
@@ -173,6 +194,8 @@ public final class IOSVoiceAudioEngine {
     }
 
     public func stopPlayback() {
+        progressTimer?.invalidate()
+        progressTimer = nil
         audioPlayer?.stop()
         audioPlayer = nil
         playerDelegate = nil

@@ -10,6 +10,11 @@ public enum CoucouTheme {
     public static let surfaceSubtle = Color(lightHex: 0xF2EFE9, darkHex: 0x2A2724)
     public static let hairline = Color(lightHex: 0xE5DFD5, darkHex: 0x35312D)
 
+    /// Distinct tactile bubble surfaces (high clarity in both Light & Dark Mode).
+    public static let sentBubbleFill = Color(lightHex: 0xE9F5EE, darkHex: 0x192C22)
+    public static let sentBubbleBorder = Color(lightHex: 0xC6E3D1, darkHex: 0x2B4C3A)
+    public static let unreadBubbleFill = Color(lightHex: 0xFFFFFF, darkHex: 0x262320)
+
     public static let inkPrimary = Color(lightHex: 0x1D1B18, darkHex: 0xF7F4EE)
     public static let inkSecondary = Color(lightHex: 0x5A544B, darkHex: 0xB8B0A4)
     public static let inkTertiary = Color(lightHex: 0x756E63, darkHex: 0x91897D)
