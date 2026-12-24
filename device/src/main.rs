@@ -244,6 +244,7 @@ fn run_hw_test(target: &str) -> ExitCode {
                         LedPattern::CardSelected {
                             color,
                             secondary: None,
+                            reveal_pct: 100,
                         },
                         0,
                     );

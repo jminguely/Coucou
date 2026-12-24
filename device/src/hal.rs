@@ -5,20 +5,29 @@
 
 use coucou_core::{ble::SasColor, protocol::ContactColor};
 
-/// Semantic LED animations mapped onto the 12× WS2812B SPI ring.
-/// Supports both uni (`secondary: None`) and duotone (`secondary: Some(B)`) contact colors.
+/// Semantic LED animations mapped onto the 12× WS2812B SPI ring at 50 Hz
+/// with automatic ~250 ms crossfade transitions between states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedPattern {
     Off,
+    /// Warm golden startup wave when the box boots (`progress_pct`: 0..=100).
+    Startup { progress_pct: u8 },
+    /// Daytime calm idle: gentle warm-gold firefly ("luciole") wandering organically around the ring.
     IdleOnline,
+    /// Nighttime quiet hours sleep: 100 % dark so the child's bedroom stays completely pitch-black.
+    IdleSleep,
+    /// Offline / Wi-Fi lost: slow soft amber firefly.
     IdleOfflineAmber,
+    /// Unread incoming voice: smooth sub-pixel comet (or opposite double-comet for duotone).
     UnreadPulse {
         color: ContactColor,
         secondary: Option<ContactColor>,
     },
+    /// NFC card placed / quick-reply halo (`reveal_pct`: 0..=100 radial opening from 12h -> 6h).
     CardSelected {
         color: ContactColor,
         secondary: Option<ContactColor>,
+        reveal_pct: u8,
     },
     /// 4-second live uni/duotone color preview from parent app with smooth fade-out (`fade_pct`: 0..=100).
     ColorPreview {
@@ -26,16 +35,23 @@ pub enum LedPattern {
         secondary: Option<ContactColor>,
         fade_pct: u8,
     },
-    RecordingRed,
-    SentConfirm,
-    PlayingGreen {
+    /// Active recording (Red button held): living crimson wave (`near_limit` = last 5 s before 60 s cap).
+    RecordingRed { near_limit: bool },
+    /// Voice sent confirmation: circular prairie-green "flight" wave (`progress_pct`: 0..=100).
+    SentConfirm { progress_pct: u8 },
+    /// Voice playback: 100 % sender's uni/duotone color(s) modulated live by voice amplitude (`level_pct`: 0..=100).
+    PlayingVoice {
         color: ContactColor,
         secondary: Option<ContactColor>,
+        level_pct: u8,
     },
+    /// Non-punitive warm-white gentle double-beat (Red without card, no message, unknown card).
+    SoftFeedback { progress_pct: u8 },
     /// Subtle asynchronous twinkling blue breathing while awaiting BLE connection.
     BleOnboardingBlue,
     /// Visual 2-color SAS confirmation (6 LEDs + 6 LEDs) awaiting physical Green press.
     BleConfirmDuo { left: SasColor, right: SasColor },
+    /// NFC card pairing pulse in target contact's uni/duotone color(s).
     NfcPairingPulse {
         color: ContactColor,
         secondary: Option<ContactColor>,
@@ -65,9 +81,9 @@ pub trait LedRingHal {
     fn show(&mut self, pattern: LedPattern, brightness_pct: u8);
 }
 
-/// Abstracts MAX98357A (`I2S` + `GPIO 25 SD` hardware shutdown) and USB UAC1 Microphone.
+/// Abstracts MAX98357A (`I2S` + `GPIO 25 SD` hardware shutdown) and USB/I2S Microphone.
 pub trait AudioHal {
-    /// Hardware anti-feedback shutdown (`GPIO 25` LOW on Pi 3B).
+    /// Hardware anti-feedback shutdown (`GPIO 25` on Pi 3B).
     /// MUST be called with `true` strictly BEFORE `start_recording()`.
     fn set_amp_shutdown(&mut self, shutdown: bool);
 

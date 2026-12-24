@@ -2520,22 +2520,25 @@ fn led_pattern_meta(
 ) {
     match p {
         LedPattern::Off => ("off".into(), None, None, None, None),
+        LedPattern::Startup { .. } => ("startup".into(), None, None, None, None),
         LedPattern::IdleOnline => ("idle_online".into(), None, None, None, None),
+        LedPattern::IdleSleep => ("idle_sleep".into(), None, None, None, None),
         LedPattern::IdleOfflineAmber => ("idle_offline".into(), None, None, None, None),
         LedPattern::UnreadPulse { color, secondary } => {
             ("unread_pulse".into(), Some(color), secondary, None, None)
         }
-        LedPattern::CardSelected { color, secondary } => {
-            ("card_selected".into(), Some(color), secondary, None, None)
-        }
+        LedPattern::CardSelected {
+            color, secondary, ..
+        } => ("card_selected".into(), Some(color), secondary, None, None),
         LedPattern::ColorPreview {
             color, secondary, ..
         } => ("color_preview".into(), Some(color), secondary, None, None),
-        LedPattern::RecordingRed => ("recording_red".into(), None, None, None, None),
-        LedPattern::SentConfirm => ("sent_confirm".into(), None, None, None, None),
-        LedPattern::PlayingGreen { color, secondary } => {
-            ("playing_green".into(), Some(color), secondary, None, None)
-        }
+        LedPattern::RecordingRed { .. } => ("recording_red".into(), None, None, None, None),
+        LedPattern::SentConfirm { .. } => ("sent_confirm".into(), None, None, None, None),
+        LedPattern::PlayingVoice {
+            color, secondary, ..
+        } => ("playing_green".into(), Some(color), secondary, None, None),
+        LedPattern::SoftFeedback { .. } => ("soft_feedback".into(), None, None, None, None),
         LedPattern::BleOnboardingBlue => ("ble_blue".into(), None, None, None, None),
         LedPattern::BleConfirmDuo { left, right } => {
             ("ble_confirm_duo".into(), None, None, Some(left), Some(right))

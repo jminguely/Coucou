@@ -542,13 +542,13 @@ async fn run_linux_hardware_loop(
                     }
                 }
 
-                // 3. Advance state machine timers & smooth 10 Hz LED animations every 100 ms
-                if tick_count % 5 == 0 {
-                    if let Ok(actions) = controller.handle(BoxEvent::Tick) {
-                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
-                    }
+                // 3. Advance state machine timers & silky 50 Hz LED animations every 20 ms!
+                if let Ok(actions) = controller.handle(BoxEvent::Tick) {
+                    dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
+                }
 
-                    // Track continuous Idle duration so staged OTA restarts only when untouched >= 5 min.
+                // Track continuous Idle duration (check every 100 ms) so staged OTA restarts only when untouched >= 5 min.
+                if tick_count % 5 == 0 {
                     if matches!(controller.state(), crate::state_machine::BoxState::Idle) {
                         let since = *idle_since.get_or_insert_with(Instant::now);
                         if ota_restart_pending.load(std::sync::atomic::Ordering::Acquire)
