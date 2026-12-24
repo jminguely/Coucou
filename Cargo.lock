@@ -642,7 +642,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "coucou-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "coucou-device"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "coucou-core",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "coucou-ffi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "coucou-core",
