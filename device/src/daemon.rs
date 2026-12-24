@@ -145,6 +145,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     }
 
     let (admin_tx, admin_rx) = tokio::sync::mpsc::unbounded_channel::<AdminHookEvent>();
+    let mic_status = Arc::new(Mutex::new(String::from("Initialisation…")));
     let net_store = Arc::new(Mutex::new(net_store));
     let node = Arc::new(
         CoucouNode::start_with_admin_hook(
@@ -154,6 +155,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
             DeviceKind::Box,
             Arc::clone(&net_store),
             Some(admin_tx),
+            Some(Arc::clone(&mic_status)),
         )
         .await?,
     );
@@ -208,13 +210,14 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
             Arc::clone(&node),
             admin_rx,
             ota_restart_pending,
+            mic_status,
         )
         .await?;
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (ble_name, admin_rx);
+        let _ = (ble_name, admin_rx, mic_status);
         println!("coucou-device: running headless network-only daemon (Ctrl-C to exit)");
         let _ = tokio::signal::ctrl_c().await;
     }
@@ -238,6 +241,7 @@ async fn run_linux_hardware_loop(
     node: Arc<CoucouNode>,
     mut admin_rx: tokio::sync::mpsc::UnboundedReceiver<AdminHookEvent>,
     ota_restart_pending: Arc<std::sync::atomic::AtomicBool>,
+    mic_status: Arc<Mutex<String>>,
 ) -> Result<()> {
     use crate::drivers::{
         audio_alsa::LinuxAlsaAudio,
@@ -250,7 +254,7 @@ async fn run_linux_hardware_loop(
 
     let (ctrl_store, _) = CoucouStore::open(data_dir, serial, Some(identity.clone()))?;
     let leds = LinuxWs2812Spi::open()?;
-    let audio = LinuxAlsaAudio::auto_capture("plughw:CARD=MAX98357A,DEV=0");
+    let audio = LinuxAlsaAudio::auto_capture_with_status("plughw:CARD=MAX98357A,DEV=0", mic_status);
     let node_for_ble = Arc::clone(&node);
     let addr_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
         serde_json::to_string(&node_for_ble.addr()).unwrap_or_default()
@@ -397,17 +401,35 @@ async fn run_linux_hardware_loop(
             }
             Some(admin_ev) = admin_rx.recv() => {
                 match admin_ev {
-                    AdminHookEvent::StartNfcPairing { peer_node_id, color } => {
-                        println!("  [ADMIN] Starting 30s NFC card pairing (color={})", color.id());
-                        let _ = controller.handle(BoxEvent::AdminStartNfcPairing { peer_node_id, color });
+                    AdminHookEvent::StartNfcPairing {
+                        peer_node_id,
+                        color,
+                        secondary_color,
+                    } => {
+                        println!("  [ADMIN] Starting 30s NFC card pairing (color={}, sec={:?})", color.id(), secondary_color.map(coucou_core::protocol::ContactColor::id));
+                        let _ = controller.handle(BoxEvent::AdminStartNfcPairing {
+                            peer_node_id,
+                            color,
+                            secondary_color,
+                        });
                     }
                     AdminHookEvent::CancelNfcPairing => {
                         println!("  [ADMIN] Cancelled NFC card pairing");
                         let _ = controller.handle(BoxEvent::AdminCancelNfcPairing);
                     }
-                    AdminHookEvent::PreviewLedColor(color) => {
-                        println!("  [ADMIN] Live 4s LED color preview (with smooth fade): {}", color.id());
-                        let _ = controller.handle(BoxEvent::AdminPreviewColor { color });
+                    AdminHookEvent::PreviewLedColor {
+                        color,
+                        secondary_color,
+                    } => {
+                        println!(
+                            "  [ADMIN] Live 4s LED color preview (with smooth fade): {} + {:?}",
+                            color.id(),
+                            secondary_color.map(coucou_core::protocol::ContactColor::id)
+                        );
+                        let _ = controller.handle(BoxEvent::AdminPreviewColor {
+                            color,
+                            secondary_color,
+                        });
                     }
                     AdminHookEvent::PeerAddrLearned { peer_node_id, addr_json } => {
                         let peer_hex = hex::encode(peer_node_id);

@@ -101,40 +101,79 @@ struct CoucouHeroEmblem: View {
     }
 }
 
-/// Signature "Jouet Tactile" avatar framed by a 12-dot LED ring in the contact's calibrated color.
+/// Signature "Jouet Tactile" avatar framed by a 12-dot LED ring in the contact's uni or duotone colors.
 struct CoucouHaloAvatar: View {
     let name: String
     let color: CoucouContactColor
+    var secondaryColor: CoucouContactColor? = nil
     var size: CGFloat = 52
     var hasUnread: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
+    private var effectiveSecondary: CoucouContactColor? {
+        guard let sec = secondaryColor, sec != color else { return nil }
+        return sec
+    }
+
     var body: some View {
         ZStack {
             if size >= 44 {
                 ForEach(0..<12, id: \.self) { index in
+                    let dotColor: CoucouContactColor = (effectiveSecondary != nil && index >= 6) ? effectiveSecondary! : color
+                    let dotSize = max(4.0, size * 0.09)
                     Circle()
-                        .fill(color.uiColor.opacity(hasUnread ? 1.0 : 0.72))
-                        .frame(width: max(3.5, size * 0.085), height: max(3.5, size * 0.085))
+                        .fill(dotColor.uiColor.opacity(hasUnread ? 1.0 : 0.85))
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    dotColor == .neige ? CoucouTheme.inkTertiary.opacity(0.45) : Color.clear,
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .frame(width: dotSize, height: dotSize)
                         .offset(y: -(size * 0.48))
-                        .rotationEffect(.degrees(Double(index) * 30))
+                        .rotationEffect(.degrees(Double(index) * 30.0 + 15.0))
                 }
                 .scaleEffect(hasUnread && pulse && !reduceMotion ? 1.05 : 1.0)
             } else {
-                Circle()
-                    .stroke(color.uiColor, lineWidth: 2.5)
-                    .frame(width: size, height: size)
+                if let sec = effectiveSecondary {
+                    Circle()
+                        .stroke(
+                            AngularGradient(colors: [color.uiColor, sec.uiColor, color.uiColor], center: .center),
+                            lineWidth: 2.5
+                        )
+                        .frame(width: size, height: size)
+                } else {
+                    Circle()
+                        .stroke(color == .neige ? CoucouTheme.inkTertiary : color.uiColor, lineWidth: 2.5)
+                        .frame(width: size, height: size)
+                }
             }
 
+            let centerFill: AnyShapeStyle = {
+                if let sec = effectiveSecondary {
+                    let c1 = color == .neige ? CoucouTheme.surfaceSubtle : color.uiColor.opacity(0.18)
+                    let c2 = sec == .neige ? CoucouTheme.surfaceSubtle : sec.uiColor.opacity(0.18)
+                    return AnyShapeStyle(LinearGradient(colors: [c1, c2], startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                return AnyShapeStyle(color == .neige ? CoucouTheme.surfaceSubtle : color.uiColor.opacity(0.16))
+            }()
+
+            let letterColor: Color = {
+                if color != .neige { return color.inkOnTint }
+                if let sec = effectiveSecondary, sec != .neige { return sec.inkOnTint }
+                return CoucouTheme.inkPrimary
+            }()
+
             Circle()
-                .fill(color.uiColor.opacity(0.15))
+                .fill(centerFill)
                 .frame(width: size * 0.74, height: size * 0.74)
                 .overlay(
                     Text(String(name.prefix(1)).uppercased())
                         .font(.system(size: size * 0.34, weight: .bold, design: .rounded))
-                        .foregroundStyle(color.uiColor)
+                        .foregroundStyle(letterColor)
                 )
         }
         .frame(width: size + 6, height: size + 6)
@@ -147,9 +186,12 @@ struct CoucouHaloAvatar: View {
     }
 }
 
-/// Hardware-synced 12-LED ring preview displayed in Box Setup, NFC Pairing, and Change Wi-Fi sheets.
+/// Hardware-synced 12-LED ring preview displayed in Box Setup, NFC Pairing (uni & duotone), and Change Wi-Fi sheets.
 struct LiveLedRingPreview: View {
     let ringColor: Color
+    var secondaryRingColor: Color? = nil
+    var primaryNeedsStroke: Bool = false
+    var secondaryNeedsStroke: Bool = false
     let centerSymbol: String
     var caption: String? = nil
 
@@ -165,23 +207,31 @@ struct LiveLedRingPreview: View {
                     .overlay(Circle().stroke(CoucouTheme.hairline, lineWidth: 1))
 
                 ForEach(0..<12, id: \.self) { i in
+                    let isSecondHalf = (secondaryRingColor != nil && i >= 6)
+                    let dotColor = isSecondHalf ? (secondaryRingColor ?? ringColor) : ringColor
+                    let needsBorder = isSecondHalf ? secondaryNeedsStroke : primaryNeedsStroke
                     Circle()
-                        .fill(ringColor)
-                        .frame(width: 10, height: 10)
+                        .fill(dotColor)
+                        .overlay(
+                            Circle()
+                                .stroke(needsBorder ? CoucouTheme.inkTertiary.opacity(0.5) : Color.clear, lineWidth: 1)
+                        )
+                        .frame(width: 11, height: 11)
                         .offset(y: -46)
-                        .rotationEffect(.degrees(Double(i) * 30))
-                        .opacity(breathe && !reduceMotion ? 1.0 : 0.65)
+                        .rotationEffect(.degrees(Double(i) * 30.0 + 15.0))
+                        .opacity(breathe && !reduceMotion ? 1.0 : 0.72)
                 }
 
                 Image(systemName: centerSymbol)
                     .font(.title2.weight(.semibold))
-                    .foregroundStyle(ringColor)
+                    .foregroundStyle(primaryNeedsStroke ? CoucouTheme.inkPrimary : ringColor)
             }
             if let caption {
                 Text(caption)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(CoucouTheme.inkSecondary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity)

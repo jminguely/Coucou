@@ -44,7 +44,8 @@ const DOMAIN_BLE_SESSION: &[u8] = b"coucou-v2-ble-session";
 const DOMAIN_BLE_SERVER_HELLO: &[u8] = b"coucou-v2-ble-server-hello";
 const DOMAIN_BLE_SAS: &[u8] = b"coucou-v2-ble-sas";
 
-/// 5 ultra-distinct LED colors engineered for zero visual confusion through diffused acrylic.
+/// 6 ultra-distinct pure LED colors (Rouge, Jaune, Vert, Bleu, Rose, Blanc) for zero
+/// visual confusion on direct-hole WS2812B LEDs (`Purple` retained only for v2 fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SasColor {
     Red,
@@ -52,9 +53,22 @@ pub enum SasColor {
     Green,
     Blue,
     Purple,
+    Pink,
+    White,
 }
 
 impl SasColor {
+    /// Active v3 6-color palette (30 distinct non-confusable pairs).
+    pub const ALL_V3: [Self; 6] = [
+        Self::Red,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Pink,
+        Self::White,
+    ];
+
+    /// Legacy v2 5-color palette (for backwards compatibility with older boxes/apps).
     pub const ALL: [Self; 5] = [
         Self::Red,
         Self::Yellow,
@@ -70,6 +84,8 @@ impl SasColor {
             Self::Green => "green",
             Self::Blue => "blue",
             Self::Purple => "purple",
+            Self::Pink => "pink",
+            Self::White => "white",
         }
     }
 
@@ -80,20 +96,25 @@ impl SasColor {
             Self::Green => "Vert",
             Self::Blue => "Bleu",
             Self::Purple => "Violet",
+            Self::Pink => "Rose",
+            Self::White => "Blanc",
         }
     }
 
+    /// Pure saturated sRGB values (gamma 2.2 applied in WS2812B SPI encoder).
     pub const fn led_rgb(self) -> [u8; 3] {
         match self {
-            Self::Red => [0xFF, 0x18, 0x18],
-            Self::Yellow => [0xFF, 0xC8, 0x00],
-            Self::Green => [0x10, 0xE8, 0x38],
-            Self::Blue => [0x18, 0x70, 0xFF],
-            Self::Purple => [0xA8, 0x28, 0xFF],
+            Self::Red => [0xFF, 0x00, 0x00],
+            Self::Yellow => [0xFF, 0xD4, 0x00],
+            Self::Green => [0x00, 0xF0, 0x20],
+            Self::Blue => [0x00, 0x38, 0xFF],
+            Self::Purple => [0x90, 0x10, 0xFF],
+            Self::Pink => [0xFF, 0x00, 0x88],
+            Self::White => [0xFF, 0xF8, 0xEE],
         }
     }
 
-    const fn from_idx(idx: u8) -> Self {
+    const fn from_idx_v2(idx: u8) -> Self {
         match idx % 5 {
             0 => Self::Red,
             1 => Self::Yellow,
@@ -102,10 +123,21 @@ impl SasColor {
             _ => Self::Purple,
         }
     }
+
+    const fn from_idx_v3(idx: u8) -> Self {
+        match idx % 6 {
+            0 => Self::Red,
+            1 => Self::Yellow,
+            2 => Self::Green,
+            3 => Self::Blue,
+            4 => Self::Pink,
+            _ => Self::White,
+        }
+    }
 }
 
-/// Visual 2-color verification duo displayed on the 12-LED ring (6 left + 6 right)
-/// and on the parent's iPhone screen. Always guaranteed `left != right` (20 distinct duos).
+/// Visual 2-color verification duo displayed on the 12-LED ring (6 LEDs + 6 LEDs)
+/// and on the parent's iPhone screen. Always guaranteed `left != right` (30 distinct duos in v3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SasColorDuo {
     pub left: SasColor,
@@ -113,10 +145,21 @@ pub struct SasColorDuo {
 }
 
 impl SasColorDuo {
+    /// Legacy v2 derivation (5 colors, 20 pairs).
     pub fn derive(
         phone_eph_pk: &[u8; 32],
         box_eph_pk: &[u8; 32],
         box_node_id: &[u8; 32],
+    ) -> Self {
+        Self::derive_with_palette(phone_eph_pk, box_eph_pk, box_node_id, false)
+    }
+
+    /// Negotiated derivation: v3 uses 6 pure primaries + White (30 pairs); v2 falls back to 5 colors.
+    pub fn derive_with_palette(
+        phone_eph_pk: &[u8; 32],
+        box_eph_pk: &[u8; 32],
+        box_node_id: &[u8; 32],
+        use_v3_palette: bool,
     ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(DOMAIN_BLE_SAS);
@@ -124,12 +167,22 @@ impl SasColorDuo {
         hasher.update(box_eph_pk);
         hasher.update(box_node_id);
         let digest = hasher.finalize();
-        let left_idx = digest[0] % 5;
-        let offset = 1 + (digest[1] % 4);
-        let right_idx = (left_idx + offset) % 5;
-        Self {
-            left: SasColor::from_idx(left_idx),
-            right: SasColor::from_idx(right_idx),
+        if use_v3_palette {
+            let left_idx = digest[0] % 6;
+            let offset = 1 + (digest[1] % 5);
+            let right_idx = (left_idx + offset) % 6;
+            Self {
+                left: SasColor::from_idx_v3(left_idx),
+                right: SasColor::from_idx_v3(right_idx),
+            }
+        } else {
+            let left_idx = digest[0] % 5;
+            let offset = 1 + (digest[1] % 4);
+            let right_idx = (left_idx + offset) % 5;
+            Self {
+                left: SasColor::from_idx_v2(left_idx),
+                right: SasColor::from_idx_v2(right_idx),
+            }
         }
     }
 
@@ -143,6 +196,9 @@ impl SasColorDuo {
 pub struct BleClientHello {
     pub protocol_version: u8,
     pub phone_ephemeral_pk: [u8; 32],
+    /// Signals support for the 6-color (with Pink + White, no Purple) SAS palette.
+    #[serde(default)]
+    pub palette_v3: bool,
 }
 
 /// Box response to `BleClientHello` proving identity ownership and providing ephemeral X25519 key.
@@ -154,6 +210,9 @@ pub struct BleServerHello {
     pub box_name: String,
     pub has_existing_admin: bool,
     pub signature: Vec<u8>,
+    /// Confirms the 6-color SAS palette was used by the box (false on legacy v0.1-v0.3.1 boxes).
+    #[serde(default)]
+    pub palette_v3: bool,
 }
 
 /// Wire reply to `BleClientHello`.
@@ -336,6 +395,7 @@ impl BleClientHandshake {
         let hello = BleClientHello {
             protocol_version: BLE_PROTOCOL_VERSION,
             phone_ephemeral_pk: eph_pk,
+            palette_v3: true,
         };
         let mut raw = Vec::new();
         ciborium::into_writer(&hello, &mut raw)
@@ -388,10 +448,11 @@ impl BleClientHandshake {
             .eph_sk
             .diffie_hellman(&X25519PublicKey::from(server_hello.box_ephemeral_pk));
         let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
-        let sas = SasColorDuo::derive(
+        let sas = SasColorDuo::derive_with_palette(
             &self.eph_pk,
             &server_hello.box_ephemeral_pk,
             &server_hello.box_node_id,
+            server_hello.palette_v3,
         );
 
         Ok(BleClientHandshakeResult {
@@ -481,7 +542,13 @@ impl BleHandshakeGate {
 
         let shared = box_eph_sk.diffie_hellman(&X25519PublicKey::from(hello.phone_ephemeral_pk));
         let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
-        let sas = SasColorDuo::derive(&hello.phone_ephemeral_pk, &box_eph_pk, &box_node_id);
+        let use_v3 = hello.palette_v3;
+        let sas = SasColorDuo::derive_with_palette(
+            &hello.phone_ephemeral_pk,
+            &box_eph_pk,
+            &box_node_id,
+            use_v3,
+        );
 
         let reply = BleHandshakeReply::Challenge(BleServerHello {
             protocol_version: BLE_PROTOCOL_VERSION,
@@ -490,6 +557,7 @@ impl BleHandshakeGate {
             box_name: box_name.to_string(),
             has_existing_admin,
             signature,
+            palette_v3: use_v3,
         });
         let mut reply_bytes = Vec::new();
         ciborium::into_writer(&reply, &mut reply_bytes)

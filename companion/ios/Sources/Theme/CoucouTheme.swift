@@ -40,7 +40,8 @@ public enum CoucouTheme {
     public static let critical = Color(lightHex: 0xC92A1D, darkHex: 0xFF695B)
 }
 
-/// The 8 calibrated contact colors synchronized between SwiftUI and the 12× WS2812B LED ring.
+/// The 8 ultra-distinct contact colors synchronized between SwiftUI and the 12× WS2812B LED ring.
+/// Can be used solo (uni) or paired (duotone) for 36+ distinct NFC photo cards.
 public enum CoucouContactColor: String, CaseIterable, Identifiable, Sendable {
     case coquelicot
     case mandarine
@@ -48,48 +49,57 @@ public enum CoucouContactColor: String, CaseIterable, Identifiable, Sendable {
     case prairie
     case lagon
     case ciel
-    case lavande
     case framboise
+    case neige
 
     public var id: String { rawValue }
 
     public var frenchName: String {
         switch self {
-        case .coquelicot: "Coquelicot"
-        case .mandarine: "Mandarine"
-        case .tournesol: "Tournesol"
-        case .prairie: "Prairie"
-        case .lagon: "Lagon"
-        case .ciel: "Ciel"
-        case .lavande: "Lavande"
-        case .framboise: "Framboise"
+        case .coquelicot: "Rouge"
+        case .mandarine: "Orange"
+        case .tournesol: "Jaune"
+        case .prairie: "Vert"
+        case .lagon: "Turquoise"
+        case .ciel: "Bleu"
+        case .framboise: "Rose"
+        case .neige: "Blanc"
         }
+    }
+
+    public var isLightSwatch: Bool {
+        self == .neige || self == .tournesol
     }
 
     public var uiColor: Color {
         switch self {
-        case .coquelicot: Color(lightHex: 0xD93829, darkHex: 0xFF695B)
-        case .mandarine: Color(lightHex: 0xC85A0E, darkHex: 0xFF9642)
-        case .tournesol: Color(lightHex: 0x9E7200, darkHex: 0xF5C542)
-        case .prairie: Color(lightHex: 0x1A7F46, darkHex: 0x3DD67C)
-        case .lagon: Color(lightHex: 0x0E7C86, darkHex: 0x35D0DC)
-        case .ciel: Color(lightHex: 0x1E66B8, darkHex: 0x5CA4F6)
-        case .lavande: Color(lightHex: 0x6E44C4, darkHex: 0xB08CFF)
-        case .framboise: Color(lightHex: 0xC22B78, darkHex: 0xFF6EB4)
+        case .coquelicot: Color(lightHex: 0xDC2626, darkHex: 0xFF5A52)
+        case .mandarine: Color(lightHex: 0xEA640C, darkHex: 0xFF9238)
+        case .tournesol: Color(lightHex: 0xE5B000, darkHex: 0xFFD426)
+        case .prairie: Color(lightHex: 0x168A45, darkHex: 0x32E06E)
+        case .lagon: Color(lightHex: 0x089199, darkHex: 0x26E0DA)
+        case .ciel: Color(lightHex: 0x1856D6, darkHex: 0x4E92FF)
+        case .framboise: Color(lightHex: 0xD91E7A, darkHex: 0xFF4DA6)
+        case .neige: Color(lightHex: 0xF5F3EE, darkHex: 0xFFFFFF)
         }
     }
 
-    /// Gamma-calibrated RGB tuple sent to the physical WS2812B ring on Pi 3B.
+    /// Adaptive ink color for initials/text when drawn over a tinted swatch of this color.
+    public var inkOnTint: Color {
+        self == .neige ? CoucouTheme.inkPrimary : uiColor
+    }
+
+    /// Pure saturated sRGB tuple matching the gamma-2.2 WS2812B LED ring on Pi 3B.
     public var ledRGB: (UInt8, UInt8, UInt8) {
         switch self {
-        case .coquelicot: (0xFF, 0x28, 0x10)
-        case .mandarine: (0xFF, 0x70, 0x00)
-        case .tournesol: (0xFF, 0xC0, 0x00)
-        case .prairie: (0x18, 0xD8, 0x48)
-        case .lagon: (0x00, 0xC8, 0xC0)
-        case .ciel: (0x18, 0x70, 0xFF)
-        case .lavande: (0x88, 0x30, 0xFF)
-        case .framboise: (0xFF, 0x18, 0x80)
+        case .coquelicot: (0xFF, 0x00, 0x00)
+        case .mandarine: (0xFF, 0x5A, 0x00)
+        case .tournesol: (0xFF, 0xD4, 0x00)
+        case .prairie: (0x00, 0xF0, 0x20)
+        case .lagon: (0x00, 0xE5, 0xD8)
+        case .ciel: (0x00, 0x38, 0xFF)
+        case .framboise: (0xFF, 0x00, 0x88)
+        case .neige: (0xFF, 0xF8, 0xEE)
         }
     }
 }

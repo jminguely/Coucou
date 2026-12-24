@@ -82,7 +82,12 @@ struct ConversationView: View {
                         LazyVStack(spacing: 12) {
                             if contact.messages.isEmpty {
                                 VStack(spacing: 14) {
-                                    CoucouHaloAvatar(name: contact.name, color: contact.color, size: 68)
+                                    CoucouHaloAvatar(
+                                        name: contact.name,
+                                        color: contact.color,
+                                        secondaryColor: contact.secondaryColor,
+                                        size: 68
+                                    )
                                     Text("Aucun message pour l’instant")
                                         .font(.headline)
                                         .fontDesign(.rounded)

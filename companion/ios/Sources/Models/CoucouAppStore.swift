@@ -46,6 +46,7 @@ public struct FamilyContactItem: Identifiable, Sendable {
     public var name: String
     public var isBox: Bool
     public var color: CoucouContactColor
+    public var secondaryColor: CoucouContactColor? = nil
     public var isOnline: Bool
     public var hasNfcCard: Bool
     public var cardUid: String?
@@ -58,6 +59,13 @@ public struct FamilyContactItem: Identifiable, Sendable {
     public var unreadCount: Int {
         messages.filter { $0.isIncoming && $0.isUnread }.count
     }
+
+    public var colorDisplayLabel: String {
+        if let sec = secondaryColor, sec != color {
+            return "\(color.frenchName) & \(sec.frenchName)"
+        }
+        return color.frenchName
+    }
 }
 
 public struct ManagedCoucouBox: Identifiable, Sendable {
@@ -66,6 +74,7 @@ public struct ManagedCoucouBox: Identifiable, Sendable {
     public var wifiSsid: String
     public var isOnline: Bool
     public var firmwareVersion: String? = nil
+    public var micStatus: String? = nil
     public var maxVolumePct: Double
     public var quietStartHour: Int
     public var quietStartMinute: Int
@@ -114,6 +123,7 @@ public final class CoucouAppStore {
         let isBox: Bool
         let isAdmin: Bool
         let colorRaw: String
+        let secondaryColorRaw: String?
     }
 
     public var totalUnreadCount: Int {
@@ -193,7 +203,8 @@ public final class CoucouAppStore {
                 name: c.name,
                 isBox: c.isBox,
                 isAdmin: c.isAdmin,
-                colorRaw: c.color.rawValue
+                colorRaw: c.color.rawValue,
+                secondaryColorRaw: c.secondaryColor?.rawValue
             )
         }
         if let data = try? JSONEncoder().encode(snapshots) {
@@ -222,6 +233,7 @@ public final class CoucouAppStore {
                 name: customNames[s.nodeIdHex] ?? s.name,
                 isBox: s.isBox,
                 color: CoucouContactColor(rawValue: s.colorRaw) ?? .ciel,
+                secondaryColor: s.secondaryColorRaw.flatMap { CoucouContactColor(rawValue: $0) },
                 isOnline: true,
                 hasNfcCard: true,
                 cardUid: nil,
@@ -367,6 +379,7 @@ public final class CoucouAppStore {
             }.value
             managedBoxes[bIdx].name = state.boxName
             managedBoxes[bIdx].firmwareVersion = state.firmwareVersion.isEmpty ? "0.1.0" : state.firmwareVersion
+            managedBoxes[bIdx].micStatus = state.micStatus.isEmpty ? nil : state.micStatus
             managedBoxes[bIdx].maxVolumePct = Double(state.maxVolumePct)
             managedBoxes[bIdx].quietStartHour = Int(state.quietStartMin) / 60
             managedBoxes[bIdx].quietStartMinute = Int(state.quietStartMin) % 60
@@ -382,6 +395,7 @@ public final class CoucouAppStore {
                     name: c.displayName,
                     isBox: c.deviceKind == .box,
                     color: Self.swiftColor(from: c.color),
+                    secondaryColor: c.secondaryColor.map { Self.swiftColor(from: $0) },
                     isOnline: true,
                     hasNfcCard: c.cardUid != nil,
                     cardUid: c.cardUid,
@@ -477,11 +491,16 @@ public final class CoucouAppStore {
         }.value
     }
 
-    public func previewRealBoxLed(boxID: UUID, color: CoucouContactColor) async {
+    public func previewRealBoxLed(
+        boxID: UUID,
+        color: CoucouContactColor,
+        secondaryColor: CoucouContactColor? = nil
+    ) async {
         guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else { return }
         let ffiColor = Self.ffiColor(from: color)
+        let ffiSec = (secondaryColor == color ? nil : secondaryColor).map { Self.ffiColor(from: $0) }
         _ = try? await Task.detached {
-            try client.adminPreviewLed(boxIrohAddrJson: addrJson, color: ffiColor)
+            try client.adminPreviewLed(boxIrohAddrJson: addrJson, color: ffiColor, secondaryColor: ffiSec)
         }.value
     }
 
@@ -490,18 +509,21 @@ public final class CoucouAppStore {
         peerNodeIdHex: String,
         displayName: String,
         color: CoucouContactColor,
+        secondaryColor: CoucouContactColor? = nil,
         spokenPcm: [Int16]
     ) async throws {
         guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
             throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
         }
         let ffiColor = Self.ffiColor(from: color)
+        let ffiSec = (secondaryColor == color ? nil : secondaryColor).map { Self.ffiColor(from: $0) }
         try await Task.detached {
             try client.adminUpdateContact(
                 boxIrohAddrJson: addrJson,
                 peerNodeIdHex: peerNodeIdHex,
                 displayName: displayName,
                 color: ffiColor,
+                secondaryColor: ffiSec,
                 spokenPcmI16: spokenPcm
             )
             try client.adminStartNfcPairing(
@@ -851,6 +873,7 @@ public final class CoucouAppStore {
                     name: displayName,
                     isBox: peer.deviceKind == .box,
                     color: Self.swiftColor(from: peer.color),
+                    secondaryColor: peer.secondaryColor.map { Self.swiftColor(from: $0) },
                     isOnline: existing?.isOnline ?? true,
                     hasNfcCard: true,
                     cardUid: nil,
@@ -1156,12 +1179,19 @@ public final class CoucouAppStore {
         await syncAll()
     }
 
-    public func pairNfcCard(boxID: UUID, contactID: UUID, color: CoucouContactColor, cardUid: String? = nil) {
+    public func pairNfcCard(
+        boxID: UUID,
+        contactID: UUID,
+        color: CoucouContactColor,
+        secondaryColor: CoucouContactColor? = nil,
+        cardUid: String? = nil
+    ) {
         guard let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }),
               let cIdx = managedBoxes[bIdx].contacts.firstIndex(where: { $0.id == contactID }) else {
             return
         }
         managedBoxes[bIdx].contacts[cIdx].color = color
+        managedBoxes[bIdx].contacts[cIdx].secondaryColor = (secondaryColor == color ? nil : secondaryColor)
         managedBoxes[bIdx].contacts[cIdx].hasSpokenName = true
         managedBoxes[bIdx].contacts[cIdx].hasNfcCard = true
         if let cardUid {
@@ -1308,8 +1338,8 @@ public final class CoucouAppStore {
         case .prairie: .prairie
         case .lagon: .lagon
         case .ciel: .ciel
-        case .lavande: .lavande
         case .framboise: .framboise
+        case .neige: .neige
         }
     }
 
@@ -1321,8 +1351,8 @@ public final class CoucouAppStore {
         case .prairie: .prairie
         case .lagon: .lagon
         case .ciel: .ciel
-        case .lavande: .lavande
         case .framboise: .framboise
+        case .neige: .neige
         }
     }
 

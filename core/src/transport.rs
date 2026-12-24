@@ -30,9 +30,13 @@ pub enum AdminHookEvent {
     StartNfcPairing {
         peer_node_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
     },
     CancelNfcPairing,
-    PreviewLedColor(ContactColor),
+    PreviewLedColor {
+        color: ContactColor,
+        secondary_color: Option<ContactColor>,
+    },
     PeerAddrLearned {
         peer_node_id: [u8; 32],
         addr_json: String,
@@ -71,11 +75,11 @@ impl CoucouNode {
         device_kind: DeviceKind,
         store: Arc<Mutex<CoucouStore>>,
     ) -> Result<Self> {
-        Self::start_with_admin_hook(mode, identity, display_name, device_kind, store, None).await
+        Self::start_with_admin_hook(mode, identity, display_name, device_kind, store, None, None).await
     }
 
     /// Spawns a live `iroh` endpoint with an optional hook forwarding live `Admin` hardware events
-    /// (NFC pairing mode, LED preview) directly into the device hardware loop.
+    /// (NFC pairing mode, LED preview, OTA trigger) and live USB microphone status.
     pub async fn start_with_admin_hook(
         mode: TransportMode,
         identity: DeviceIdentity,
@@ -83,6 +87,7 @@ impl CoucouNode {
         device_kind: DeviceKind,
         store: Arc<Mutex<CoucouStore>>,
         admin_tx: Option<mpsc::UnboundedSender<AdminHookEvent>>,
+        mic_status: Option<Arc<Mutex<String>>>,
     ) -> Result<Self> {
         let display_name = display_name.into();
         let builder = match mode {
@@ -113,9 +118,10 @@ impl CoucouNode {
                         let st = Arc::clone(&store_clone);
                         let ep = ep_clone.clone();
                         let hook = admin_tx.clone();
+                        let mic = mic_status.clone();
                         tokio::spawn(async move {
                             if let Ok(conn) = incoming.await {
-                                let _ = handle_connection(conn, ep, id, name, device_kind, st, hook).await;
+                                let _ = handle_connection(conn, ep, id, name, device_kind, st, hook, mic).await;
                             }
                         });
                     }
@@ -373,6 +379,7 @@ impl CoucouNode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     conn: iroh::endpoint::Connection,
     endpoint: Endpoint,
@@ -381,6 +388,7 @@ async fn handle_connection(
     device_kind: DeviceKind,
     store: Arc<Mutex<CoucouStore>>,
     admin_tx: Option<mpsc::UnboundedSender<AdminHookEvent>>,
+    mic_status: Option<Arc<Mutex<String>>>,
 ) -> Result<()> {
     let remote_id: [u8; 32] = *conn.remote_id().as_bytes();
 
@@ -478,7 +486,7 @@ async fn handle_connection(
                         message: "admin role required".into(),
                     }
                 } else {
-                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), cmd, now).await
+                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), mic_status.as_ref(), cmd, now).await
                 }
             }
             _ => WireFrame::Error {
@@ -624,6 +632,7 @@ async fn handle_admin_command(
     identity: &DeviceIdentity,
     device_kind: DeviceKind,
     admin_tx: Option<&mpsc::UnboundedSender<AdminHookEvent>>,
+    mic_status: Option<&Arc<Mutex<String>>>,
     cmd: AdminCommand,
     now: i64,
 ) -> WireFrame {
@@ -693,11 +702,15 @@ async fn handle_admin_command(
                             role: p.role,
                             device_kind: p.device_kind,
                             color: p.color,
+                            secondary_color: p.secondary_color,
                             card_uid,
                             has_spoken_name,
                         }
                     })
                     .collect();
+                let current_mic_status = mic_status
+                    .and_then(|m| m.lock().ok().map(|s| s.clone()))
+                    .unwrap_or_default();
                 Ok(AdminResult::BoxState {
                     settings,
                     unread_count,
@@ -705,6 +718,7 @@ async fn handle_admin_command(
                     nfc_card_count,
                     contacts,
                     firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+                    mic_status: current_mic_status,
                 })
             })();
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
@@ -721,10 +735,11 @@ async fn handle_admin_command(
             peer_node_id,
             display_name,
             color,
+            secondary_color,
             spoken_label_audio,
         } => {
             let res = (|| -> Result<()> {
-                st.update_peer_profile(&peer_node_id, &display_name, color)?;
+                st.update_peer_profile(&peer_node_id, &display_name, color, secondary_color)?;
                 if let Some(audio) = spoken_label_audio
                     && !audio.is_empty()
                 {
@@ -738,14 +753,18 @@ async fn handle_admin_command(
             }
         }
         AdminCommand::StartNfcPairing { peer_node_id, .. } => {
-            let color = st
+            let (color, secondary_color) = st
                 .get_peer(&peer_node_id)
                 .ok()
                 .flatten()
-                .map(|p| p.color)
-                .unwrap_or(ContactColor::Ciel);
+                .map(|p| (p.color, p.secondary_color))
+                .unwrap_or((ContactColor::Ciel, None));
             if let Some(tx) = admin_tx {
-                let _ = tx.send(AdminHookEvent::StartNfcPairing { peer_node_id, color });
+                let _ = tx.send(AdminHookEvent::StartNfcPairing {
+                    peer_node_id,
+                    color,
+                    secondary_color,
+                });
             }
             WireFrame::AdminResult(AdminResult::NfcPairingStarted)
         }
@@ -757,7 +776,22 @@ async fn handle_admin_command(
         }
         AdminCommand::PreviewLedColor(color) => {
             if let Some(tx) = admin_tx {
-                let _ = tx.send(AdminHookEvent::PreviewLedColor(color));
+                let _ = tx.send(AdminHookEvent::PreviewLedColor {
+                    color,
+                    secondary_color: None,
+                });
+            }
+            WireFrame::AdminResult(AdminResult::Ok)
+        }
+        AdminCommand::PreviewLedDuo {
+            color,
+            secondary_color,
+        } => {
+            if let Some(tx) = admin_tx {
+                let _ = tx.send(AdminHookEvent::PreviewLedColor {
+                    color,
+                    secondary_color,
+                });
             }
             WireFrame::AdminResult(AdminResult::Ok)
         }

@@ -240,7 +240,13 @@ fn run_hw_test(target: &str) -> ExitCode {
                 println!("Testing 12x WS2812B ring at 35% brightness across all 8 Coucou colors...");
                 for color in ContactColor::ALL {
                     println!("  -> {}", color.id());
-                    let px = render_pattern_pixels(LedPattern::CardSelected { color }, 0);
+                    let px = render_pattern_pixels(
+                        LedPattern::CardSelected {
+                            color,
+                            secondary: None,
+                        },
+                        0,
+                    );
                     let _ = ring.write_pixels(&px, 35);
                     thread::sleep(Duration::from_millis(600));
                 }
@@ -310,9 +316,9 @@ fn run_hw_test(target: &str) -> ExitCode {
             use coucou_device::drivers::audio_alsa::{LinuxAlsaAudio, detect_usb_capture_device};
             use coucou_device::hal::AudioHal;
             match detect_usb_capture_device() {
-                Some(dev) => println!("USB microphone detected: {dev}"),
+                Some(dev) => println!("USB microphone detected: {} ({})", dev.alsa_dev, dev.label),
                 None => {
-                    eprintln!("No USB microphone detected (`arecord -l` returned no capture device).");
+                    eprintln!("No USB microphone detected (`/proc/asound/pcm` & `arecord -l` returned no capture device).");
                     return ExitCode::FAILURE;
                 }
             }

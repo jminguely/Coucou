@@ -6,23 +6,40 @@
 use coucou_core::{ble::SasColor, protocol::ContactColor};
 
 /// Semantic LED animations mapped onto the 12× WS2812B SPI ring.
+/// Supports both uni (`secondary: None`) and duotone (`secondary: Some(B)`) contact colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedPattern {
     Off,
     IdleOnline,
     IdleOfflineAmber,
-    UnreadPulse { color: ContactColor },
-    CardSelected { color: ContactColor },
-    /// 4-second live color preview from parent app with smooth fade-out (`fade_pct`: 0..=100).
-    ColorPreview { color: ContactColor, fade_pct: u8 },
+    UnreadPulse {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    CardSelected {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    /// 4-second live uni/duotone color preview from parent app with smooth fade-out (`fade_pct`: 0..=100).
+    ColorPreview {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+        fade_pct: u8,
+    },
     RecordingRed,
     SentConfirm,
-    PlayingGreen { color: ContactColor },
+    PlayingGreen {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
     /// Subtle asynchronous twinkling blue breathing while awaiting BLE connection.
     BleOnboardingBlue,
-    /// Visual 2-color SAS confirmation (6 left LEDs + 6 right LEDs) awaiting physical Green press.
+    /// Visual 2-color SAS confirmation (6 LEDs + 6 LEDs) awaiting physical Green press.
     BleConfirmDuo { left: SasColor, right: SasColor },
-    NfcPairingPulse { color: ContactColor },
+    NfcPairingPulse {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
     /// Progressive red warning gauge while holding Red + Green from 6 s to 15 s.
     FactoryResetHold { progress_leds: u8 },
     /// Pulsing red awaiting the exact `Red -> Green -> Green -> Red` sequence (`0..=4` matched).

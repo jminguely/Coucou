@@ -106,7 +106,7 @@ async fn sec02_and_sec06_role_escalation_and_revocation_blocked() -> Result<()> 
     st_box.upsert_peer(
         &id_contact.signed_card("Mamie", DeviceKind::Phone),
         PeerRole::Contact,
-        ContactColor::Lavande,
+        ContactColor::Neige,
         now,
     )?;
     st_contact.upsert_peer(

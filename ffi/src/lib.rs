@@ -116,8 +116,8 @@ pub enum FfiContactColor {
     Prairie,
     Lagon,
     Ciel,
-    Lavande,
     Framboise,
+    Neige,
 }
 
 impl From<ContactColor> for FfiContactColor {
@@ -129,8 +129,8 @@ impl From<ContactColor> for FfiContactColor {
             ContactColor::Prairie => Self::Prairie,
             ContactColor::Lagon => Self::Lagon,
             ContactColor::Ciel => Self::Ciel,
-            ContactColor::Lavande => Self::Lavande,
             ContactColor::Framboise => Self::Framboise,
+            ContactColor::Neige => Self::Neige,
         }
     }
 }
@@ -144,8 +144,8 @@ impl From<FfiContactColor> for ContactColor {
             FfiContactColor::Prairie => Self::Prairie,
             FfiContactColor::Lagon => Self::Lagon,
             FfiContactColor::Ciel => Self::Ciel,
-            FfiContactColor::Lavande => Self::Lavande,
             FfiContactColor::Framboise => Self::Framboise,
+            FfiContactColor::Neige => Self::Neige,
         }
     }
 }
@@ -157,6 +157,7 @@ pub struct FfiPeerSummary {
     pub role: FfiPeerRole,
     pub device_kind: FfiDeviceKind,
     pub color: FfiContactColor,
+    pub secondary_color: Option<FfiContactColor>,
     pub is_revoked: bool,
 }
 
@@ -194,6 +195,8 @@ pub enum FfiSasColor {
     Green,
     Blue,
     Purple,
+    Pink,
+    White,
 }
 
 impl From<SasColor> for FfiSasColor {
@@ -204,6 +207,8 @@ impl From<SasColor> for FfiSasColor {
             SasColor::Green => Self::Green,
             SasColor::Blue => Self::Blue,
             SasColor::Purple => Self::Purple,
+            SasColor::Pink => Self::Pink,
+            SasColor::White => Self::White,
         }
     }
 }
@@ -229,6 +234,7 @@ pub enum FfiBleConfirmStatus {
 pub struct FfiLedVisualState {
     pub pattern_name: String,
     pub color: Option<FfiContactColor>,
+    pub secondary_color: Option<FfiContactColor>,
     pub sas_left: Option<FfiSasColor>,
     pub sas_right: Option<FfiSasColor>,
     pub brightness_pct: u8,
@@ -519,6 +525,7 @@ impl CoucouBoxSimulator {
                 role: p.role.into(),
                 device_kind: p.device_kind.into(),
                 color: p.color.into(),
+                secondary_color: p.secondary_color.map(Into::into),
                 is_revoked: p.status != PeerStatus::Active,
             })
             .collect::<Vec<_>>();
@@ -538,7 +545,7 @@ impl CoucouBoxSimulator {
             .collect();
 
         let iroh_addr_json = serde_json::to_string(&self.node.addr()).unwrap_or_default();
-        let (pattern_name, led_color, sas_left, sas_right) =
+        let (pattern_name, led_color, led_secondary, sas_left, sas_right) =
             led_pattern_meta(guard.controller.leds().pattern);
         let is_awaiting_ble_confirm =
             matches!(guard.controller.state(), BoxState::BleAwaitingConfirm { .. });
@@ -565,6 +572,7 @@ impl CoucouBoxSimulator {
             led: FfiLedVisualState {
                 pattern_name,
                 color: led_color.map(Into::into),
+                secondary_color: led_secondary.map(Into::into),
                 sas_left: sas_left.map(Into::into),
                 sas_right: sas_right.map(Into::into),
                 brightness_pct: guard.controller.leds().brightness_pct,
@@ -778,6 +786,7 @@ impl CoucouBoxSimulator {
         guard.controller.handle(BoxEvent::AdminStartNfcPairing {
             peer_node_id: peer_id,
             color: color.into(),
+            secondary_color: None,
         })?;
         guard.push_log("Mode appairage carte NFC activé — posez une carte vierge !");
         Ok(())
@@ -1136,15 +1145,22 @@ fn dispatch_sim_http(
             #[derive(serde::Deserialize)]
             struct LedReq {
                 color: String,
+                #[serde(default)]
+                secondary_color: Option<String>,
             }
             let Ok(req) = serde_json::from_slice::<LedReq>(body) else {
                 return (400, r#"{"error":"invalid color"}"#.into());
             };
             let color = ContactColor::from_id(&req.color).unwrap_or(ContactColor::Ciel);
+            let secondary_color = req
+                .secondary_color
+                .as_deref()
+                .and_then(ContactColor::from_id);
             if let Ok(mut guard) = lock_inner(inner) {
-                let _ = guard
-                    .controller
-                    .handle(BoxEvent::AdminPreviewColor { color });
+                let _ = guard.controller.handle(BoxEvent::AdminPreviewColor {
+                    color,
+                    secondary_color,
+                });
                 guard.push_log(format!(
                     "Aperçu anneau LED 4 s avec fondu progressif : {}",
                     color.id()
@@ -1157,6 +1173,8 @@ fn dispatch_sim_http(
             struct PairReq {
                 peer_node_id_hex: String,
                 color: String,
+                #[serde(default)]
+                secondary_color: Option<String>,
             }
             let Ok(req) = serde_json::from_slice::<PairReq>(body) else {
                 return (400, r#"{"error":"invalid pairing request"}"#.into());
@@ -1165,6 +1183,10 @@ fn dispatch_sim_http(
                 return (400, r#"{"error":"invalid peer_node_id_hex"}"#.into());
             };
             let color = ContactColor::from_id(&req.color).unwrap_or(ContactColor::Ciel);
+            let secondary_color = req
+                .secondary_color
+                .as_deref()
+                .and_then(ContactColor::from_id);
             let Ok(mut guard) = lock_inner(inner) else {
                 return (500, r#"{"error":"lock"}"#.into());
             };
@@ -1172,6 +1194,7 @@ fn dispatch_sim_http(
             let _ = guard.controller.handle(BoxEvent::AdminStartNfcPairing {
                 peer_node_id: peer_id,
                 color,
+                secondary_color,
             });
             guard.push_log(format!(
                 "Appairage carte NFC demandé par l'iPhone ({}) — cliquez « Poser une carte vierge » !",
@@ -1587,6 +1610,7 @@ impl CoucouCompanionClient {
                 role: p.role.into(),
                 device_kind: p.device_kind.into(),
                 color: p.color.into(),
+                secondary_color: p.secondary_color.map(Into::into),
                 is_revoked: p.status != PeerStatus::Active,
             })
             .collect())
@@ -1824,6 +1848,7 @@ impl CoucouCompanionClient {
             role: FfiPeerRole::Admin,
             device_kind: FfiDeviceKind::Box,
             color: FfiContactColor::Ciel,
+            secondary_color: None,
             is_revoked: false,
         })
     }
@@ -1845,10 +1870,12 @@ impl CoucouCompanionClient {
                 unread_count,
                 contacts,
                 firmware_version,
+                mic_status,
                 ..
             } => Ok(FfiAdminBoxState {
                 box_name: settings.box_name,
                 firmware_version,
+                mic_status,
                 max_volume_pct: settings.max_volume_pct,
                 quiet_start_min: settings.quiet_start_min,
                 quiet_end_min: settings.quiet_end_min,
@@ -1861,6 +1888,7 @@ impl CoucouCompanionClient {
                         role: c.role.into(),
                         device_kind: c.device_kind.into(),
                         color: c.color.into(),
+                        secondary_color: c.secondary_color.map(Into::into),
                         card_uid: c.card_uid,
                         has_spoken_name: c.has_spoken_name,
                     })
@@ -1912,6 +1940,7 @@ impl CoucouCompanionClient {
         peer_node_id_hex: String,
         display_name: String,
         color: FfiContactColor,
+        secondary_color: Option<FfiContactColor>,
         mut spoken_pcm_i16: Vec<i16>,
     ) -> Result<(), FfiError> {
         let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
@@ -1932,6 +1961,7 @@ impl CoucouCompanionClient {
                 peer_node_id,
                 display_name,
                 color: color.into(),
+                secondary_color: secondary_color.map(Into::into),
                 spoken_label_audio,
             },
         ))?;
@@ -1987,16 +2017,22 @@ impl CoucouCompanionClient {
         &self,
         box_iroh_addr_json: String,
         color: FfiContactColor,
+        secondary_color: Option<FfiContactColor>,
     ) -> Result<(), FfiError> {
         let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
             FfiError::Protocol {
                 message: format!("invalid box addr: {e}"),
             }
         })?;
-        let _ = self.rt.block_on(
-            self.node
-                .send_admin_command(&addr, AdminCommand::PreviewLedColor(color.into())),
-        )?;
+        let cmd = if let Some(sec) = secondary_color.filter(|&c| c != color) {
+            AdminCommand::PreviewLedDuo {
+                color: color.into(),
+                secondary_color: Some(sec.into()),
+            }
+        } else {
+            AdminCommand::PreviewLedColor(color.into())
+        };
+        let _ = self.rt.block_on(self.node.send_admin_command(&addr, cmd))?;
         Ok(())
     }
 
@@ -2059,6 +2095,7 @@ impl CoucouCompanionClient {
                 role: role.into(),
                 device_kind: device_kind.into(),
                 color,
+                secondary_color: None,
                 is_revoked: false,
             }),
             AdminResult::Error(message) => Err(FfiError::Protocol { message }),
@@ -2132,6 +2169,7 @@ pub struct FfiAdminContactInfo {
     pub role: FfiPeerRole,
     pub device_kind: FfiDeviceKind,
     pub color: FfiContactColor,
+    pub secondary_color: Option<FfiContactColor>,
     pub card_uid: Option<String>,
     pub has_spoken_name: bool,
 }
@@ -2140,6 +2178,7 @@ pub struct FfiAdminContactInfo {
 pub struct FfiAdminBoxState {
     pub box_name: String,
     pub firmware_version: String,
+    pub mic_status: String,
     pub max_volume_pct: u8,
     pub quiet_start_min: u16,
     pub quiet_end_min: u16,
@@ -2369,6 +2408,7 @@ impl CoucouBleClientSession {
                         role: FfiPeerRole::Admin,
                         device_kind: FfiDeviceKind::Box,
                         color: FfiContactColor::Ciel,
+                        secondary_color: None,
                         is_revoked: false,
                     },
                     box_iroh_addr_json,
@@ -2469,24 +2509,44 @@ fn state_label(state: &BoxState) -> String {
     }
 }
 
-fn led_pattern_meta(p: LedPattern) -> (String, Option<ContactColor>, Option<SasColor>, Option<SasColor>) {
+fn led_pattern_meta(
+    p: LedPattern,
+) -> (
+    String,
+    Option<ContactColor>,
+    Option<ContactColor>,
+    Option<SasColor>,
+    Option<SasColor>,
+) {
     match p {
-        LedPattern::Off => ("off".into(), None, None, None),
-        LedPattern::IdleOnline => ("idle_online".into(), None, None, None),
-        LedPattern::IdleOfflineAmber => ("idle_offline".into(), None, None, None),
-        LedPattern::UnreadPulse { color } => ("unread_pulse".into(), Some(color), None, None),
-        LedPattern::CardSelected { color } => ("card_selected".into(), Some(color), None, None),
-        LedPattern::ColorPreview { color, .. } => ("color_preview".into(), Some(color), None, None),
-        LedPattern::RecordingRed => ("recording_red".into(), None, None, None),
-        LedPattern::SentConfirm => ("sent_confirm".into(), None, None, None),
-        LedPattern::PlayingGreen { color } => ("playing_green".into(), Some(color), None, None),
-        LedPattern::BleOnboardingBlue => ("ble_blue".into(), None, None, None),
-        LedPattern::BleConfirmDuo { left, right } => {
-            ("ble_confirm_duo".into(), None, Some(left), Some(right))
+        LedPattern::Off => ("off".into(), None, None, None, None),
+        LedPattern::IdleOnline => ("idle_online".into(), None, None, None, None),
+        LedPattern::IdleOfflineAmber => ("idle_offline".into(), None, None, None, None),
+        LedPattern::UnreadPulse { color, secondary } => {
+            ("unread_pulse".into(), Some(color), secondary, None, None)
         }
-        LedPattern::NfcPairingPulse { color } => ("nfc_pairing".into(), Some(color), None, None),
-        LedPattern::FactoryResetHold { .. } => ("factory_reset_hold".into(), None, None, None),
-        LedPattern::FactoryResetConfirm { .. } => ("factory_reset_confirm".into(), None, None, None),
+        LedPattern::CardSelected { color, secondary } => {
+            ("card_selected".into(), Some(color), secondary, None, None)
+        }
+        LedPattern::ColorPreview {
+            color, secondary, ..
+        } => ("color_preview".into(), Some(color), secondary, None, None),
+        LedPattern::RecordingRed => ("recording_red".into(), None, None, None, None),
+        LedPattern::SentConfirm => ("sent_confirm".into(), None, None, None, None),
+        LedPattern::PlayingGreen { color, secondary } => {
+            ("playing_green".into(), Some(color), secondary, None, None)
+        }
+        LedPattern::BleOnboardingBlue => ("ble_blue".into(), None, None, None, None),
+        LedPattern::BleConfirmDuo { left, right } => {
+            ("ble_confirm_duo".into(), None, None, Some(left), Some(right))
+        }
+        LedPattern::NfcPairingPulse { color, secondary } => {
+            ("nfc_pairing".into(), Some(color), secondary, None, None)
+        }
+        LedPattern::FactoryResetHold { .. } => ("factory_reset_hold".into(), None, None, None, None),
+        LedPattern::FactoryResetConfirm { .. } => {
+            ("factory_reset_confirm".into(), None, None, None, None)
+        }
     }
 }
 

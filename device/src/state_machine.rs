@@ -52,9 +52,16 @@ pub enum BoxEvent {
     GreenPressed,
     GreenReleased,
     IncomingVoiceArrived { sender_id: [u8; 32], color: ContactColor },
-    AdminStartNfcPairing { peer_node_id: [u8; 32], color: ContactColor },
+    AdminStartNfcPairing {
+        peer_node_id: [u8; 32],
+        color: ContactColor,
+        secondary_color: Option<ContactColor>,
+    },
     AdminCancelNfcPairing,
-    AdminPreviewColor { color: ContactColor },
+    AdminPreviewColor {
+        color: ContactColor,
+        secondary_color: Option<ContactColor>,
+    },
     BlePairingRequested { left: SasColor, right: SasColor },
     WifiStatusChanged { online: bool },
 }
@@ -75,6 +82,7 @@ pub enum BoxState {
     CardSelected {
         peer_node_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         card_present: bool,
         removed_at_ms: Option<u64>,
     },
@@ -84,16 +92,19 @@ pub enum BoxState {
     Recording {
         target_peer_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         started_at_ms: u64,
     },
     QuickReplyWindow {
         reply_peer_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         started_at_ms: u64,
     },
     NfcPairingMode {
         peer_node_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         started_at_ms: u64,
     },
     FactoryResetConfirm {
@@ -127,7 +138,7 @@ pub struct CoucouBoxController<L, A, B, C> {
     green_down: bool,
     combo_started_at_ms: Option<u64>,
     ble_triggered_in_combo: bool,
-    color_preview: Option<(ContactColor, u64)>,
+    color_preview: Option<(ContactColor, Option<ContactColor>, u64)>,
     sent_confirm_until_ms: Option<u64>,
 }
 
@@ -233,12 +244,17 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 }
             }
 
-            BoxEvent::AdminPreviewColor { color } => {
+            BoxEvent::AdminPreviewColor {
+                color,
+                secondary_color,
+            } => {
                 if matches!(self.state, BoxState::Idle | BoxState::CardSelected { .. }) {
-                    self.color_preview = Some((color, now));
+                    let sec = secondary_color.filter(|&c| c != color);
+                    self.color_preview = Some((color, sec, now));
                     self.leds.show(
                         LedPattern::ColorPreview {
                             color,
+                            secondary: sec,
                             fade_pct: 100,
                         },
                         brightness,
@@ -262,14 +278,26 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 }
             }
 
-            BoxEvent::AdminStartNfcPairing { peer_node_id, color } => {
+            BoxEvent::AdminStartNfcPairing {
+                peer_node_id,
+                color,
+                secondary_color,
+            } => {
+                let sec = secondary_color.filter(|&c| c != color);
                 self.color_preview = None;
                 self.state = BoxState::NfcPairingMode {
                     peer_node_id,
                     color,
+                    secondary_color: sec,
                     started_at_ms: now,
                 };
-                self.leds.show(LedPattern::NfcPairingPulse { color }, brightness);
+                self.leds.show(
+                    LedPattern::NfcPairingPulse {
+                        color,
+                        secondary: sec,
+                    },
+                    brightness,
+                );
                 self.audio
                     .play_prompt(SystemPrompt::PoseLaCartePourAssocier, settings.max_volume_pct);
             }
@@ -288,12 +316,19 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 if let BoxState::NfcPairingMode {
                     peer_node_id,
                     color,
+                    secondary_color,
                     ..
                 } = self.state
                 {
                     self.store
                         .assign_nfc_card(&uid, &peer_node_id, self.clock.now_utc_secs())?;
-                    self.leds.show(LedPattern::CardSelected { color }, brightness);
+                    self.leds.show(
+                        LedPattern::CardSelected {
+                            color,
+                            secondary: secondary_color,
+                        },
+                        brightness,
+                    );
                     self.audio
                         .play_prompt(SystemPrompt::CarteAssociee, settings.max_volume_pct);
                     self.audio
@@ -326,11 +361,17 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     self.state = BoxState::CardSelected {
                         peer_node_id: peer.node_id,
                         color: peer.color,
+                        secondary_color: peer.secondary_color,
                         card_present: true,
                         removed_at_ms: None,
                     };
-                    self.leds
-                        .show(LedPattern::CardSelected { color: peer.color }, brightness);
+                    self.leds.show(
+                        LedPattern::CardSelected {
+                            color: peer.color,
+                            secondary: peer.secondary_color,
+                        },
+                        brightness,
+                    );
                     if !already_selected {
                         if let Ok(Some(raw)) = self.store.read_spoken_label(&peer.node_id)
                             && let Some(pcm) = decode_audio_pcm_v1(&raw)
@@ -415,14 +456,23 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     BoxState::CardSelected {
                         peer_node_id,
                         color,
+                        secondary_color,
                         ..
                     }
                     | BoxState::QuickReplyWindow {
                         reply_peer_id: peer_node_id,
                         color,
+                        secondary_color,
                         ..
                     } => {
-                        self.begin_recording(peer_node_id, color, now, &settings, brightness);
+                        self.begin_recording(
+                            peer_node_id,
+                            color,
+                            secondary_color,
+                            now,
+                            &settings,
+                            brightness,
+                        );
                     }
                     BoxState::Idle | BoxState::UnknownCard { .. } => {
                         self.audio
@@ -440,6 +490,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 if let BoxState::Recording {
                     target_peer_id,
                     color,
+                    secondary_color,
                     started_at_ms,
                 } = self.state
                 {
@@ -447,6 +498,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     if let Some(action) = self.finish_recording(
                         target_peer_id,
                         color,
+                        secondary_color,
                         elapsed_ms,
                         &settings,
                         brightness,
@@ -574,14 +626,25 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 }
 
                 // 2. Smooth 4-second live color preview (2.5 s solid + 1.5 s cosine fade-out)
-                if let Some((preview_color, started_at)) = self.color_preview {
+                if let Some((preview_color, preview_secondary, started_at)) = self.color_preview {
                     let elapsed = now.saturating_sub(started_at);
                     if elapsed >= COLOR_PREVIEW_TOTAL_MS {
                         self.color_preview = None;
                         if matches!(self.state, BoxState::Idle) {
                             self.refresh_idle_leds();
-                        } else if let BoxState::CardSelected { color, .. } = self.state {
-                            self.leds.show(LedPattern::CardSelected { color }, brightness);
+                        } else if let BoxState::CardSelected {
+                            color,
+                            secondary_color,
+                            ..
+                        } = self.state
+                        {
+                            self.leds.show(
+                                LedPattern::CardSelected {
+                                    color,
+                                    secondary: secondary_color,
+                                },
+                                brightness,
+                            );
                         }
                     } else {
                         let fade_pct = if elapsed <= COLOR_PREVIEW_SOLID_MS {
@@ -597,6 +660,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         self.leds.show(
                             LedPattern::ColorPreview {
                                 color: preview_color,
+                                secondary: preview_secondary,
                                 fade_pct,
                             },
                             brightness,
@@ -612,8 +676,19 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         return Ok(actions);
                     } else {
                         self.sent_confirm_until_ms = None;
-                        if let BoxState::CardSelected { color, .. } = self.state {
-                            self.leds.show(LedPattern::CardSelected { color }, brightness);
+                        if let BoxState::CardSelected {
+                            color,
+                            secondary_color,
+                            ..
+                        } = self.state
+                        {
+                            self.leds.show(
+                                LedPattern::CardSelected {
+                                    color,
+                                    secondary: secondary_color,
+                                },
+                                brightness,
+                            );
                         } else if matches!(self.state, BoxState::Idle) {
                             self.refresh_idle_leds();
                         }
@@ -625,6 +700,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     BoxState::Recording {
                         target_peer_id,
                         color,
+                        secondary_color,
                         started_at_ms,
                     } => {
                         let elapsed = now.saturating_sub(started_at_ms);
@@ -632,6 +708,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                             && let Some(action) = self.finish_recording(
                                 target_peer_id,
                                 color,
+                                secondary_color,
                                 elapsed,
                                 &settings,
                                 brightness,
@@ -685,13 +762,20 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     BoxState::NfcPairingMode {
                         started_at_ms,
                         color,
+                        secondary_color,
                         ..
                     } => {
                         if now.saturating_sub(started_at_ms) >= NFC_PAIRING_TIMEOUT_MS {
                             self.state = BoxState::Idle;
                             self.refresh_idle_leds();
                         } else {
-                            self.leds.show(LedPattern::NfcPairingPulse { color }, brightness);
+                            self.leds.show(
+                                LedPattern::NfcPairingPulse {
+                                    color,
+                                    secondary: secondary_color,
+                                },
+                                brightness,
+                            );
                         }
                     }
                     BoxState::FactoryResetConfirm {
@@ -793,6 +877,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         &mut self,
         target_peer_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         now_ms: u64,
         settings: &BoxSettings,
         brightness: u8,
@@ -808,6 +893,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         self.state = BoxState::Recording {
             target_peer_id,
             color,
+            secondary_color,
             started_at_ms: now_ms,
         };
     }
@@ -816,6 +902,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         &mut self,
         target_peer_id: [u8; 32],
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
         elapsed_ms: u64,
         settings: &BoxSettings,
         brightness: u8,
@@ -828,13 +915,20 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         self.state = BoxState::CardSelected {
             peer_node_id: target_peer_id,
             color,
+            secondary_color,
             card_present: false,
             removed_at_ms: Some(now_ms),
         };
 
         // Ignore accidental taps shorter than 800 ms.
         if elapsed_ms < u64::from(MIN_VOICE_DURATION_MS) {
-            self.leds.show(LedPattern::CardSelected { color }, brightness);
+            self.leds.show(
+                LedPattern::CardSelected {
+                    color,
+                    secondary: secondary_color,
+                },
+                brightness,
+            );
             return Ok(None);
         }
 
@@ -899,11 +993,11 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             return Ok(None);
         };
 
-        let color = self
+        let (color, secondary_color) = self
             .store
             .get_peer(&msg.peer_node_id)?
-            .map(|p| p.color)
-            .unwrap_or(ContactColor::Prairie);
+            .map(|p| (p.color, p.secondary_color))
+            .unwrap_or((ContactColor::Prairie, None));
 
         let is_quiet = settings.is_quiet_at(self.clock.local_minutes_since_midnight());
         let volume = if is_quiet {
@@ -912,7 +1006,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             settings.max_volume_pct
         };
 
-        self.leds.show(LedPattern::PlayingGreen { color }, brightness);
+        self.leds.show(
+            LedPattern::PlayingGreen {
+                color,
+                secondary: secondary_color,
+            },
+            brightness,
+        );
         self.audio.set_amp_shutdown(false);
         let raw_audio = self.store.read_inbox_audio(msg.msg_id)?;
         let msg_pcm = decode_audio_pcm_v1(&raw_audio).unwrap_or_default();
@@ -956,6 +1056,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             self.state = BoxState::QuickReplyWindow {
                 reply_peer_id: msg.peer_node_id,
                 color,
+                secondary_color,
                 started_at_ms: now_ms,
             };
         }
@@ -987,14 +1088,15 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         if let Ok(unread) = self.store.list_unread_inbox(None)
             && let Some(first) = unread.first()
         {
-            let color = self
+            let (color, secondary) = self
                 .store
                 .get_peer(&first.peer_node_id)
                 .ok()
                 .flatten()
-                .map(|p| p.color)
-                .unwrap_or(ContactColor::Prairie);
-            self.leds.show(LedPattern::UnreadPulse { color }, brightness);
+                .map(|p| (p.color, p.secondary_color))
+                .unwrap_or((ContactColor::Prairie, None));
+            self.leds
+                .show(LedPattern::UnreadPulse { color, secondary }, brightness);
             return;
         }
         self.leds.show(LedPattern::IdleOnline, brightness);
@@ -1127,7 +1229,7 @@ mod tests {
         store.upsert_peer(
             &mamie.signed_card("Mamie", DeviceKind::Phone),
             PeerRole::Contact,
-            ContactColor::Lavande,
+            ContactColor::Neige,
             100,
         )?;
         store.assign_nfc_card("04AABBCC112233", &mamie.node_id(), 100)?;
@@ -1313,12 +1415,14 @@ mod tests {
     fn color_preview_lasts_4s_with_smooth_fade() -> coucou_core::Result<()> {
         let (_dir, mut ctrl, _) = setup_provisioned_box()?;
         ctrl.handle(BoxEvent::AdminPreviewColor {
-            color: ContactColor::Lavande,
+            color: ContactColor::Neige,
+            secondary_color: Some(ContactColor::Ciel),
         })?;
         assert_eq!(
             ctrl.leds().history.last().map(|(p, _)| *p),
             Some(LedPattern::ColorPreview {
-                color: ContactColor::Lavande,
+                color: ContactColor::Neige,
+                secondary: Some(ContactColor::Ciel),
                 fade_pct: 100
             })
         );
@@ -1328,7 +1432,8 @@ mod tests {
         assert_eq!(
             ctrl.leds().history.last().map(|(p, _)| *p),
             Some(LedPattern::ColorPreview {
-                color: ContactColor::Lavande,
+                color: ContactColor::Neige,
+                secondary: Some(ContactColor::Ciel),
                 fade_pct: 100
             })
         );
@@ -1338,7 +1443,8 @@ mod tests {
         assert!(matches!(
             ctrl.leds().history.last().map(|(p, _)| *p),
             Some(LedPattern::ColorPreview {
-                color: ContactColor::Lavande,
+                color: ContactColor::Neige,
+                secondary: Some(ContactColor::Ciel),
                 fade_pct
             }) if (1..99).contains(&fade_pct)
         ));

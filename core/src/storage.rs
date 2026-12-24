@@ -34,6 +34,7 @@ pub struct PeerRecord {
     pub role: PeerRole,
     pub device_kind: DeviceKind,
     pub color: ContactColor,
+    pub secondary_color: Option<ContactColor>,
     pub status: PeerStatus,
     pub wake_url: Option<String>,
 }
@@ -144,6 +145,7 @@ impl CoucouStore {
                 role TEXT NOT NULL,
                 device_kind TEXT NOT NULL,
                 color_id TEXT NOT NULL,
+                secondary_color_id TEXT,
                 status TEXT NOT NULL,
                 wake_url TEXT,
                 created_at_utc INTEGER NOT NULL
@@ -180,6 +182,11 @@ impl CoucouStore {
                 ON messages(direction, state, peer_node_id);
             ",
         )?;
+
+        // Idempotent migration for existing boxes upgrading from v0.1–v0.3.1 to v0.3.2 duotones.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE peers ADD COLUMN secondary_color_id TEXT", []);
 
         // Seed default box settings if missing.
         let defaults = BoxSettings::default();
@@ -275,7 +282,7 @@ impl CoucouStore {
     pub fn get_peer(&self, node_id: &[u8; 32]) -> Result<Option<PeerRecord>> {
         self.conn
             .query_row(
-                "SELECT node_id, x25519_pk, display_name, role, device_kind, color_id, status, wake_url
+                "SELECT node_id, x25519_pk, display_name, role, device_kind, color_id, status, wake_url, secondary_color_id
                  FROM peers WHERE node_id = ?1",
                 params![node_id.as_slice()],
                 row_to_peer,
@@ -286,7 +293,7 @@ impl CoucouStore {
 
     pub fn list_active_peers(&self) -> Result<Vec<PeerRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT node_id, x25519_pk, display_name, role, device_kind, color_id, status, wake_url
+            "SELECT node_id, x25519_pk, display_name, role, device_kind, color_id, status, wake_url, secondary_color_id
              FROM peers WHERE status = 'Active' ORDER BY display_name ASC",
         )?;
         let rows = stmt.query_map([], row_to_peer)?;
@@ -350,7 +357,7 @@ impl CoucouStore {
     pub fn resolve_nfc_card(&self, card_uid: &str) -> Result<Option<PeerRecord>> {
         self.conn
             .query_row(
-                "SELECT p.node_id, p.x25519_pk, p.display_name, p.role, p.device_kind, p.color_id, p.status, p.wake_url
+                "SELECT p.node_id, p.x25519_pk, p.display_name, p.role, p.device_kind, p.color_id, p.status, p.wake_url, p.secondary_color_id
                  FROM nfc_cards c
                  JOIN peers p ON p.node_id = c.peer_node_id
                  WHERE c.card_uid = ?1 AND p.status = 'Active'",
@@ -564,16 +571,18 @@ impl CoucouStore {
         self.at_rest.decrypt_blob(&msg_id.to_string(), &sealed)
     }
 
-    /// Updates a paired contact's display name and calibrated LED color.
+    /// Updates a paired contact's display name and calibrated uni/duotone LED color(s).
     pub fn update_peer_profile(
         &self,
         node_id: &[u8; 32],
         display_name: &str,
         color: ContactColor,
+        secondary_color: Option<ContactColor>,
     ) -> Result<()> {
+        let sec = secondary_color.filter(|&c| c != color).map(ContactColor::id);
         self.conn.execute(
-            "UPDATE peers SET display_name = ?1, color_id = ?2 WHERE node_id = ?3",
-            params![display_name, color.id(), node_id.as_slice()],
+            "UPDATE peers SET display_name = ?1, color_id = ?2, secondary_color_id = ?3 WHERE node_id = ?4",
+            params![display_name, color.id(), sec, node_id.as_slice()],
         )?;
         Ok(())
     }
@@ -805,6 +814,12 @@ fn row_to_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
     let kind_s: String = r.get(4)?;
     let color_s: String = r.get(5)?;
     let status_s: String = r.get(6)?;
+    let sec_color_s: Option<String> = r.get(8).ok().flatten();
+    let color = ContactColor::from_id(&color_s).unwrap_or(ContactColor::Ciel);
+    let secondary_color = sec_color_s
+        .as_deref()
+        .and_then(ContactColor::from_id)
+        .filter(|&c| c != color);
     Ok(PeerRecord {
         node_id,
         x25519_pk,
@@ -815,7 +830,8 @@ fn row_to_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
         } else {
             DeviceKind::Phone
         },
-        color: ContactColor::from_id(&color_s).unwrap_or(ContactColor::Ciel),
+        color,
+        secondary_color,
         status: if status_s == "Active" {
             PeerStatus::Active
         } else {
@@ -868,7 +884,7 @@ mod tests {
         let (store, _id) = CoucouStore::open(dir.path(), "pi3b-serial-001", None)?;
         let mamie = DeviceIdentity::generate();
         let card = mamie.signed_card("Mamie", DeviceKind::Phone);
-        store.upsert_peer(&card, PeerRole::Contact, ContactColor::Lavande, 1_000)?;
+        store.upsert_peer(&card, PeerRole::Contact, ContactColor::Neige, 1_000)?;
 
         let old_read_1 = Uuid::now_v7();
         let old_read_2 = Uuid::now_v7();

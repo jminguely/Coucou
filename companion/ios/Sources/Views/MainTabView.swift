@@ -247,6 +247,7 @@ private struct CoucouConversationCard: View {
             CoucouHaloAvatar(
                 name: contact.name,
                 color: contact.color,
+                secondaryColor: contact.secondaryColor,
                 size: 56,
                 hasUnread: contact.unreadCount > 0
             )

@@ -665,16 +665,22 @@ struct LiveSimulatorWorkspaceView: View {
         if led.patternName == "ble_confirm_duo", let left = led.sasLeft, let right = led.sasRight {
             return index < 6 ? sasSwiftColor(right) : sasSwiftColor(left)
         }
+        if let primary = led.color, let sec = led.secondaryColor, sec != primary,
+           ["card_selected", "color_preview", "unread_pulse", "nfc_pairing"].contains(led.patternName) {
+            return index < 6 ? swiftColor(primary) : swiftColor(sec)
+        }
         return ringColor(for: led)
     }
 
     private func sasSwiftColor(_ c: FfiSasColor) -> Color {
         switch c {
-        case .red: Color(red: 0.92, green: 0.16, blue: 0.14)
-        case .yellow: Color(red: 0.95, green: 0.74, blue: 0.05)
-        case .green: Color(red: 0.10, green: 0.74, blue: 0.28)
-        case .blue: Color(red: 0.12, green: 0.44, blue: 0.96)
-        case .purple: Color(red: 0.62, green: 0.20, blue: 0.92)
+        case .red: Color(red: 0.92, green: 0.14, blue: 0.12)
+        case .yellow: Color(red: 0.96, green: 0.78, blue: 0.0)
+        case .green: Color(red: 0.08, green: 0.78, blue: 0.24)
+        case .blue: Color(red: 0.10, green: 0.36, blue: 0.96)
+        case .purple: Color(red: 0.58, green: 0.18, blue: 0.92)
+        case .pink: Color(red: 0.92, green: 0.12, blue: 0.56)
+        case .white: Color(red: 0.97, green: 0.96, blue: 0.94)
         }
     }
 
@@ -693,14 +699,14 @@ struct LiveSimulatorWorkspaceView: View {
 
     private func swiftColor(_ c: FfiContactColor) -> Color {
         switch c {
-        case .coquelicot: Color(red: 0.85, green: 0.22, blue: 0.16)
-        case .mandarine: Color(red: 0.78, green: 0.35, blue: 0.05)
-        case .tournesol: Color(red: 0.62, green: 0.45, blue: 0.0)
-        case .prairie: Color(red: 0.10, green: 0.50, blue: 0.27)
-        case .lagon: Color(red: 0.05, green: 0.49, blue: 0.53)
-        case .ciel: Color(red: 0.12, green: 0.40, blue: 0.72)
-        case .lavande: Color(red: 0.43, green: 0.27, blue: 0.77)
-        case .framboise: Color(red: 0.76, green: 0.17, blue: 0.47)
+        case .coquelicot: Color(red: 0.86, green: 0.15, blue: 0.15)
+        case .mandarine: Color(red: 0.92, green: 0.39, blue: 0.05)
+        case .tournesol: Color(red: 0.90, green: 0.69, blue: 0.0)
+        case .prairie: Color(red: 0.09, green: 0.54, blue: 0.27)
+        case .lagon: Color(red: 0.03, green: 0.57, blue: 0.60)
+        case .ciel: Color(red: 0.09, green: 0.34, blue: 0.84)
+        case .framboise: Color(red: 0.85, green: 0.12, blue: 0.48)
+        case .neige: Color(red: 0.96, green: 0.95, blue: 0.93)
         }
     }
 }

@@ -31,8 +31,9 @@ pub enum PeerRole {
     Contact,
 }
 
-/// The 8 calibrated UI ↔ WS2812B LED contact colors from `DESIGN.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The 8 ultra-distinct UI ↔ WS2812B LED contact colors (gamma-calibrated, zero Blue/Purple clash).
+/// Can be combined 1-color (uni) or 2-color (duotone) for 36+ distinct photo cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ContactColor {
     Coquelicot,
     Mandarine,
@@ -40,8 +41,9 @@ pub enum ContactColor {
     Prairie,
     Lagon,
     Ciel,
-    Lavande,
     Framboise,
+    #[serde(alias = "Lavande")]
+    Neige,
 }
 
 impl ContactColor {
@@ -52,8 +54,8 @@ impl ContactColor {
         ContactColor::Prairie,
         ContactColor::Lagon,
         ContactColor::Ciel,
-        ContactColor::Lavande,
         ContactColor::Framboise,
+        ContactColor::Neige,
     ];
 
     pub fn id(self) -> &'static str {
@@ -64,26 +66,30 @@ impl ContactColor {
             Self::Prairie => "prairie",
             Self::Lagon => "lagon",
             Self::Ciel => "ciel",
-            Self::Lavande => "lavande",
             Self::Framboise => "framboise",
+            Self::Neige => "neige",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
+        if id.eq_ignore_ascii_case("lavande") {
+            return Some(Self::Neige);
+        }
         Self::ALL.into_iter().find(|c| c.id() == id)
     }
 
-    /// Gamma-calibrated RGB color for the 12× WS2812B LED ring.
+    /// Pure saturated sRGB color for WS2812B LEDs (gamma 2.2 is applied in the SPI driver,
+    /// so primary channels stay clean without stray cross-channel bleed).
     pub fn led_rgb(self) -> [u8; 3] {
         match self {
-            Self::Coquelicot => [0xFF, 0x28, 0x10],
-            Self::Mandarine => [0xFF, 0x70, 0x00],
-            Self::Tournesol => [0xFF, 0xC0, 0x00],
-            Self::Prairie => [0x18, 0xD8, 0x48],
-            Self::Lagon => [0x00, 0xC8, 0xC0],
-            Self::Ciel => [0x18, 0x70, 0xFF],
-            Self::Lavande => [0x88, 0x30, 0xFF],
-            Self::Framboise => [0xFF, 0x18, 0x80],
+            Self::Coquelicot => [0xFF, 0x00, 0x00], // Pure Red
+            Self::Mandarine => [0xFF, 0x5A, 0x00],  // Crisp Orange
+            Self::Tournesol => [0xFF, 0xD4, 0x00],  // Pure Yellow
+            Self::Prairie => [0x00, 0xF0, 0x20],    // Pure Green
+            Self::Lagon => [0x00, 0xE5, 0xD8],      // Vivid Turquoise / Cyan
+            Self::Ciel => [0x00, 0x38, 0xFF],       // Deep Pure Blue
+            Self::Framboise => [0xFF, 0x00, 0x88],  // Vivid Hot Pink / Magenta
+            Self::Neige => [0xFF, 0xF8, 0xEE],      // Crisp Warm White
         }
     }
 }
@@ -215,6 +221,8 @@ pub enum AdminCommand {
         peer_node_id: [u8; 32],
         display_name: String,
         color: ContactColor,
+        #[serde(default)]
+        secondary_color: Option<ContactColor>,
         spoken_label_audio: Option<Vec<u8>>,
     },
     RevokePeer {
@@ -226,6 +234,10 @@ pub enum AdminCommand {
     },
     CancelNfcPairing,
     PreviewLedColor(ContactColor),
+    PreviewLedDuo {
+        color: ContactColor,
+        secondary_color: Option<ContactColor>,
+    },
     CreateInvite {
         intended_role: PeerRole,
     },
@@ -258,6 +270,8 @@ pub struct AdminContactInfo {
     pub display_name: String,
     pub role: PeerRole,
     pub color: ContactColor,
+    #[serde(default)]
+    pub secondary_color: Option<ContactColor>,
     pub card_uid: Option<String>,
     pub has_spoken_name: bool,
     #[serde(default = "default_device_kind_phone")]
@@ -277,6 +291,8 @@ pub enum AdminResult {
         contacts: Vec<AdminContactInfo>,
         #[serde(default)]
         firmware_version: String,
+        #[serde(default)]
+        mic_status: String,
     },
     NfcPairingStarted,
     InviteCreated {

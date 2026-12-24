@@ -229,6 +229,8 @@ struct BoxSetupWizardView: View {
                 SasDuoLedRingPreview(
                     leftColor: sasSwiftColor(ch.leftColor),
                     rightColor: sasSwiftColor(ch.rightColor),
+                    leftIsWhite: ch.leftColor == .white,
+                    rightIsWhite: ch.rightColor == .white,
                     label: ch.colorsLabel
                 )
 
@@ -904,11 +906,13 @@ struct BoxSetupWizardView: View {
 
     private func sasSwiftColor(_ c: FfiSasColor) -> Color {
         switch c {
-        case .red: Color(red: 0.92, green: 0.16, blue: 0.14)
-        case .yellow: Color(red: 0.95, green: 0.74, blue: 0.05)
-        case .green: Color(red: 0.10, green: 0.74, blue: 0.28)
-        case .blue: Color(red: 0.12, green: 0.44, blue: 0.96)
-        case .purple: Color(red: 0.62, green: 0.20, blue: 0.92)
+        case .red: Color(red: 0.92, green: 0.14, blue: 0.12)
+        case .yellow: Color(red: 0.96, green: 0.78, blue: 0.0)
+        case .green: Color(red: 0.08, green: 0.78, blue: 0.24)
+        case .blue: Color(red: 0.10, green: 0.36, blue: 0.96)
+        case .purple: Color(red: 0.58, green: 0.18, blue: 0.92)
+        case .pink: Color(red: 0.92, green: 0.12, blue: 0.56)
+        case .white: Color(red: 0.97, green: 0.96, blue: 0.94)
         }
     }
 
@@ -925,10 +929,12 @@ struct BoxSetupWizardView: View {
     }
 }
 
-/// Visual 12-LED ring preview showing the exact 2-color SAS split (6 left + 6 right LEDs).
+/// Visual 12-LED ring preview showing the exact 2-color SAS split (6 LEDs + 6 LEDs).
 private struct SasDuoLedRingPreview: View {
     let leftColor: Color
     let rightColor: Color
+    var leftIsWhite: Bool = false
+    var rightIsWhite: Bool = false
     let label: String
 
     var body: some View {
@@ -941,18 +947,30 @@ private struct SasDuoLedRingPreview: View {
 
                 ForEach(0..<12, id: \.self) { i in
                     let isRight = i < 6
+                    let dotColor = isRight ? rightColor : leftColor
+                    let isWhite = isRight ? rightIsWhite : leftIsWhite
                     Circle()
-                        .fill(isRight ? rightColor : leftColor)
+                        .fill(dotColor)
+                        .overlay(
+                            Circle()
+                                .stroke(isWhite ? CoucouTheme.inkTertiary.opacity(0.55) : Color.clear, lineWidth: 1)
+                        )
                         .frame(width: 15, height: 15)
-                        .shadow(color: (isRight ? rightColor : leftColor).opacity(0.45), radius: 4)
+                        .shadow(color: (isWhite ? Color.black.opacity(0.12) : dotColor.opacity(0.45)), radius: 4)
                         .offset(y: -54)
                         .rotationEffect(.degrees(Double(i) * 30.0 + 15.0))
                 }
 
                 VStack(spacing: 4) {
                     HStack(spacing: 6) {
-                        Circle().fill(leftColor).frame(width: 14, height: 14)
-                        Circle().fill(rightColor).frame(width: 14, height: 14)
+                        Circle()
+                            .fill(leftColor)
+                            .overlay(Circle().stroke(leftIsWhite ? CoucouTheme.inkTertiary.opacity(0.55) : Color.clear, lineWidth: 1))
+                            .frame(width: 14, height: 14)
+                        Circle()
+                            .fill(rightColor)
+                            .overlay(Circle().stroke(rightIsWhite ? CoucouTheme.inkTertiary.opacity(0.55) : Color.clear, lineWidth: 1))
+                            .frame(width: 14, height: 14)
                     }
                     Text(label)
                         .font(.caption.bold())
@@ -962,9 +980,10 @@ private struct SasDuoLedRingPreview: View {
                 }
                 .frame(width: 82)
             }
-            Text("6 LEDs d’un côté, 6 LEDs de l’autre")
+            Text("6 LEDs d’une couleur, 6 LEDs de l’autre (peu importe l’orientation)")
                 .font(.caption)
                 .foregroundStyle(CoucouTheme.inkSecondary)
+                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)

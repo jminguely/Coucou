@@ -79,7 +79,12 @@ struct BoxDetailView: View {
                                 selectedContactForNfc = contact
                             } label: {
                                 HStack(spacing: 12) {
-                                    CoucouHaloAvatar(name: contact.name, color: contact.color, size: 42)
+                                    CoucouHaloAvatar(
+                                        name: contact.name,
+                                        color: contact.color,
+                                        secondaryColor: contact.secondaryColor,
+                                        size: 42
+                                    )
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
                                             Text(contact.name)
@@ -95,7 +100,7 @@ struct BoxDetailView: View {
                                         }
                                         Text(
                                             contact.hasNfcCard
-                                                ? "\(contact.isBox ? "Boîte • " : "")Carte photo prête • \(contact.color.frenchName)"
+                                                ? "\(contact.isBox ? "Boîte • " : "")Carte photo prête • \(contact.colorDisplayLabel)"
                                                 : "\(contact.isBox ? "Boîte • " : "")Toucher pour associer une carte photo"
                                         )
                                         .font(.footnote)
@@ -263,6 +268,20 @@ struct BoxDetailView: View {
                                 .foregroundStyle(CoucouTheme.inkTertiary)
                         }
                         .listRowBackground(CoucouTheme.surface)
+
+                        if let mic = box.micStatus, !mic.isEmpty {
+                            let micOk = mic.lowercased().hasPrefix("actif")
+                            HStack(alignment: .top, spacing: 10) {
+                                Label("Micro USB", systemImage: micOk ? "mic.fill" : "mic.slash.fill")
+                                    .foregroundStyle(micOk ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
+                                Spacer(minLength: 8)
+                                Text(mic)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            .listRowBackground(CoucouTheme.surface)
+                        }
                     }
 
                     Section {
@@ -308,8 +327,14 @@ struct BoxDetailView: View {
                         boxName: box.name,
                         simPort: box.simPort,
                         contact: contact
-                    ) { chosenColor, cardUid in
-                        store.pairNfcCard(boxID: boxID, contactID: contact.id, color: chosenColor, cardUid: cardUid)
+                    ) { chosenColor, chosenSecondary, cardUid in
+                        store.pairNfcCard(
+                            boxID: boxID,
+                            contactID: contact.id,
+                            color: chosenColor,
+                            secondaryColor: chosenSecondary,
+                            cardUid: cardUid
+                        )
                         Task {
                             if box.simPort != nil {
                                 await store.syncSimulatedBoxes()
@@ -391,13 +416,14 @@ private struct NfcCardPairingSheet: View {
     let boxName: String
     let simPort: Int?
     let contact: FamilyContactItem
-    let onPaired: (CoucouContactColor, String?) -> Void
+    let onPaired: (CoucouContactColor, CoucouContactColor?, String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var step = 1
     @State private var isRecordingLabel = false
     @State private var recordedLabelPcm: [Int16] = []
     @State private var selectedColor: CoucouContactColor
+    @State private var selectedSecondaryColor: CoucouContactColor?
     @State private var waitingForBoxCard = false
     @State private var pairingError: String?
 
@@ -407,7 +433,7 @@ private struct NfcCardPairingSheet: View {
         boxName: String,
         simPort: Int?,
         contact: FamilyContactItem,
-        onPaired: @escaping (CoucouContactColor, String?) -> Void
+        onPaired: @escaping (CoucouContactColor, CoucouContactColor?, String?) -> Void
     ) {
         self.store = store
         self.boxID = boxID
@@ -416,6 +442,14 @@ private struct NfcCardPairingSheet: View {
         self.contact = contact
         self.onPaired = onPaired
         self._selectedColor = State(initialValue: contact.color)
+        self._selectedSecondaryColor = State(initialValue: contact.secondaryColor)
+    }
+
+    private var colorPreviewCaption: String {
+        if let sec = selectedSecondaryColor, sec != selectedColor {
+            return "Duotone en direct sur \(boxName) : \(selectedColor.frenchName) & \(sec.frenchName)"
+        }
+        return "Couleur unie en direct sur \(boxName) : \(selectedColor.frenchName)"
     }
 
     var body: some View {
@@ -474,58 +508,107 @@ private struct NfcCardPairingSheet: View {
                         .frame(maxWidth: .infinity)
                         .disabled(recordedLabelPcm.isEmpty || isRecordingLabel)
                 } else if step == 2 {
-                    Text("Choisir la couleur de l’anneau LED")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text("Couleur(s) de la carte NFC")
+                                .font(.title2.bold())
+                                .fontDesign(.rounded)
 
-                    LiveLedRingPreview(
-                        ringColor: selectedColor.uiColor,
-                        centerSymbol: "sparkles",
-                        caption: "Aperçu en direct sur \(boxName) : \(selectedColor.frenchName)"
-                    )
+                            LiveLedRingPreview(
+                                ringColor: selectedColor.uiColor,
+                                secondaryRingColor: selectedSecondaryColor?.uiColor,
+                                primaryNeedsStroke: selectedColor == .neige,
+                                secondaryNeedsStroke: selectedSecondaryColor == .neige,
+                                centerSymbol: "sparkles",
+                                caption: colorPreviewCaption
+                            )
 
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-                        ForEach(CoucouContactColor.allCases) { color in
-                            Button {
-                                selectedColor = color
-                                if let port = simPort {
-                                    #if DEBUG && targetEnvironment(simulator)
-                                    Task { await SimBoxBridgeClient.previewLed(port: port, colorId: color.rawValue) }
-                                    #else
-                                    _ = port
-                                    #endif
-                                } else {
-                                    Task { await store.previewRealBoxLed(boxID: boxID, color: color) }
-                                }
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Circle()
-                                        .fill(color.uiColor)
-                                        .frame(width: 40, height: 40)
-                                        .overlay(
-                                            Circle()
-                                                .stroke(CoucouTheme.inkPrimary, lineWidth: selectedColor == color ? 3 : 0)
-                                                .padding(-3)
-                                        )
-                                    Text(color.frenchName)
-                                        .font(.caption2)
-                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Couleur principale")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.inkPrimary)
+
+                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                                    ForEach(CoucouContactColor.allCases) { color in
+                                        colorSwatchButton(
+                                            color: color,
+                                            isSelected: selectedColor == color
+                                        ) {
+                                            selectedColor = color
+                                            if selectedSecondaryColor == color {
+                                                selectedSecondaryColor = nil
+                                            }
+                                            triggerLiveLedPreview()
+                                        }
+                                    }
                                 }
                             }
-                            .buttonStyle(.plain)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("2e couleur (Duotone — optionnel)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(CoucouTheme.inkPrimary)
+                                    Spacer()
+                                    if selectedSecondaryColor != nil {
+                                        Button("Uni") {
+                                            selectedSecondaryColor = nil
+                                            triggerLiveLedPreview()
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                    }
+                                }
+
+                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                                    Button {
+                                        selectedSecondaryColor = nil
+                                        triggerLiveLedPreview()
+                                    } label: {
+                                        VStack(spacing: 6) {
+                                            Circle()
+                                                .fill(CoucouTheme.surfaceSubtle)
+                                                .frame(width: 38, height: 38)
+                                                .overlay(
+                                                    Image(systemName: "circle.slash")
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                                                )
+                                                .overlay(
+                                                    Circle()
+                                                        .stroke(CoucouTheme.inkPrimary, lineWidth: selectedSecondaryColor == nil ? 2.5 : 0)
+                                                        .padding(-3)
+                                                )
+                                            Text("Uni")
+                                                .font(.caption2)
+                                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    ForEach(CoucouContactColor.allCases.filter { $0 != selectedColor }) { color in
+                                        colorSwatchButton(
+                                            color: color,
+                                            isSelected: selectedSecondaryColor == color
+                                        ) {
+                                            selectedSecondaryColor = color
+                                            triggerLiveLedPreview()
+                                        }
+                                    }
+                                }
+                            }
+
+                            Button("Passer à la carte NFC") {
+                                step = 3
+                                Task { await startLiveBoxPairingAndPoll() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(CoucouTheme.talkRedFill)
+                            .controlSize(.large)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 6)
                         }
                     }
-
-                    Spacer()
-
-                    Button("Passer à la carte NFC") {
-                        step = 3
-                        Task { await startLiveBoxPairingAndPoll() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(CoucouTheme.talkRedFill)
-                    .controlSize(.large)
-                    .frame(maxWidth: .infinity)
                 } else {
                     Text("Poser la carte sur la boîte")
                         .font(.title2.bold())
@@ -539,6 +622,9 @@ private struct NfcCardPairingSheet: View {
 
                     LiveLedRingPreview(
                         ringColor: selectedColor.uiColor,
+                        secondaryRingColor: selectedSecondaryColor?.uiColor,
+                        primaryNeedsStroke: selectedColor == .neige,
+                        secondaryNeedsStroke: selectedSecondaryColor == .neige,
                         centerSymbol: "wave.3.up",
                         caption: waitingForBoxCard ? "Boîte prête — posez la carte sur l’anneau lumineux…" : "Activation du lecteur NFC sur la boîte…"
                     )
@@ -567,6 +653,51 @@ private struct NfcCardPairingSheet: View {
         }
     }
 
+    private func colorSwatchButton(
+        color: CoucouContactColor,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Circle()
+                    .fill(color.uiColor)
+                    .frame(width: 38, height: 38)
+                    .overlay(
+                        Circle()
+                            .stroke(color == .neige ? CoucouTheme.inkTertiary.opacity(0.5) : Color.clear, lineWidth: 1)
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(CoucouTheme.inkPrimary, lineWidth: isSelected ? 2.5 : 0)
+                            .padding(-3)
+                    )
+                Text(color.frenchName)
+                    .font(.caption2)
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func triggerLiveLedPreview() {
+        if let port = simPort {
+            #if DEBUG && targetEnvironment(simulator)
+            Task { await SimBoxBridgeClient.previewLed(port: port, colorId: selectedColor.rawValue) }
+            #else
+            _ = port
+            #endif
+        } else {
+            Task {
+                await store.previewRealBoxLed(
+                    boxID: boxID,
+                    color: selectedColor,
+                    secondaryColor: selectedSecondaryColor
+                )
+            }
+        }
+    }
+
     private func startLiveBoxPairingAndPoll() async {
         pairingError = nil
         guard let peerHex = contact.peerNodeIdHex else { return }
@@ -584,7 +715,7 @@ private struct NfcCardPairingSheet: View {
                 if let status = try? await SimBoxBridgeClient.fetchStatus(port: port),
                    let peer = status.peers.first(where: { $0.node_id_hex == peerHex }),
                    let uid = peer.card_uid {
-                    onPaired(selectedColor, uid)
+                    onPaired(selectedColor, selectedSecondaryColor, uid)
                     dismiss()
                     return
                 }
@@ -602,6 +733,7 @@ private struct NfcCardPairingSheet: View {
                 peerNodeIdHex: peerHex,
                 displayName: contact.name,
                 color: selectedColor,
+                secondaryColor: selectedSecondaryColor,
                 spokenPcm: recordedLabelPcm
             )
             waitingForBoxCard = true
@@ -612,7 +744,7 @@ private struct NfcCardPairingSheet: View {
                    let updatedPeer = updatedBox.contacts.first(where: { $0.peerNodeIdHex == peerHex }),
                    let newUid = updatedPeer.cardUid,
                    (previousUid == nil || newUid != previousUid) {
-                    onPaired(selectedColor, newUid)
+                    onPaired(selectedColor, selectedSecondaryColor, newUid)
                     dismiss()
                     return
                 }
