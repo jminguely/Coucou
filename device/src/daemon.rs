@@ -305,9 +305,17 @@ async fn run_linux_hardware_loop(
         seen_unread.len()
     );
 
+    let peer_addrs_path = data_dir.join("identity/peer_addrs.json");
+    let mut peer_addrs: std::collections::HashMap<String, String> = fs::read_to_string(&peer_addrs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
     let dispatch_actions = |actions: Vec<BoxAction>,
                             ble_tx: &tokio::sync::mpsc::UnboundedSender<BleControlCmd>,
-                            reset_flag: &mut bool| {
+                            reset_flag: &mut bool,
+                            node_ref: &Arc<CoucouNode>,
+                            addrs: &std::collections::HashMap<String, String>| {
         for a in actions {
             println!("  [ACT] {a:?}");
             match a {
@@ -316,6 +324,28 @@ async fn run_linux_hardware_loop(
                 }
                 BoxAction::BlePairingRejected => {
                     let _ = ble_tx.send(BleControlCmd::RejectPairing);
+                }
+                BoxAction::OutboxEnqueued { recipient_id, .. } => {
+                    let peer_hex = hex::encode(recipient_id);
+                    let cached_addr = addrs
+                        .get(&peer_hex)
+                        .and_then(|json| serde_json::from_str::<iroh::EndpointAddr>(json).ok());
+                    let target_addr = cached_addr.or_else(|| {
+                        iroh::EndpointId::from_bytes(&recipient_id)
+                            .ok()
+                            .map(iroh::EndpointAddr::new)
+                    });
+                    if let Some(addr) = target_addr {
+                        let n = Arc::clone(node_ref);
+                        let now_utc = SystemClockHal::default().now_utc_secs();
+                        tokio::spawn(async move {
+                            if let Ok(sent) = n.flush_outbox(&addr, &recipient_id, now_utc).await
+                                && sent > 0
+                            {
+                                println!("  [OUTBOX] Pushed {sent} E2EE voice(s) directly to peer");
+                            }
+                        });
+                    }
                 }
                 BoxAction::FactoryResetTriggered => {
                     *reset_flag = true;
@@ -346,7 +376,7 @@ async fn run_linux_hardware_loop(
                             right.french_name()
                         );
                         if let Ok(actions) = controller.handle(BoxEvent::BlePairingRequested { left, right }) {
-                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
                         }
                     }
                     BlePeripheralEvent::AdminEnrolled { admin_name, box_name } => {
@@ -372,6 +402,14 @@ async fn run_linux_hardware_loop(
                         println!("  [ADMIN] Live 4s LED color preview (with smooth fade): {}", color.id());
                         let _ = controller.handle(BoxEvent::AdminPreviewColor { color });
                     }
+                    AdminHookEvent::PeerAddrLearned { peer_node_id, addr_json } => {
+                        let peer_hex = hex::encode(peer_node_id);
+                        println!("  [ADMIN] Learned remote box iroh address for {}…", &peer_hex[..12]);
+                        peer_addrs.insert(peer_hex, addr_json);
+                        if let Ok(raw) = serde_json::to_vec_pretty(&peer_addrs) {
+                            let _ = coucou_core::storage::write_file_atomic(&peer_addrs_path, &raw);
+                        }
+                    }
                 }
             }
             Some(uid_opt) = nfc_rx.recv() => {
@@ -391,7 +429,7 @@ async fn run_linux_hardware_loop(
                         }
                         last_uid = Some(uid.clone());
                         if let Ok(actions) = controller.handle(BoxEvent::NfcCardPresent { uid }) {
-                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                            dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
                         }
                     }
                     None => {
@@ -417,13 +455,13 @@ async fn run_linux_hardware_loop(
                 if let Some(pressed) = red_edge {
                     println!("  [BTN] Red (Parler): {}", if pressed { "PRESSED" } else { "RELEASED" });
                     if let Ok(actions) = controller.handle(if pressed { BoxEvent::RedPressed } else { BoxEvent::RedReleased }) {
-                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
                     }
                 }
                 if let Some(pressed) = green_edge {
                     println!("  [BTN] Green (Écouter): {}", if pressed { "PRESSED" } else { "RELEASED" });
                     if let Ok(actions) = controller.handle(if pressed { BoxEvent::GreenPressed } else { BoxEvent::GreenReleased }) {
-                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
                     }
                 }
 
@@ -457,7 +495,7 @@ async fn run_linux_hardware_loop(
                 // 3. Advance state machine timers & smooth 10 Hz LED animations every 100 ms
                 if tick_count % 5 == 0 {
                     if let Ok(actions) = controller.handle(BoxEvent::Tick) {
-                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested);
+                        dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
                     }
 
                     // Track continuous Idle duration so staged OTA restarts only when untouched >= 5 min.

@@ -33,6 +33,10 @@ pub enum AdminHookEvent {
     },
     CancelNfcPairing,
     PreviewLedColor(ContactColor),
+    PeerAddrLearned {
+        peer_node_id: [u8; 32],
+        addr_json: String,
+    },
 }
 
 /// Mode of `iroh` endpoint binding.
@@ -317,7 +321,7 @@ impl CoucouNode {
                     return Err(CoucouError::Unauthorized("inviter identity mismatch".into()));
                 }
                 let st = lock_store(&self.store)?;
-                st.upsert_peer(&inviter_card, PeerRole::Contact, color, now_utc)?;
+                st.upsert_peer(&inviter_card, assigned_role, color, now_utc)?;
                 Ok(assigned_role)
             }
             WireFrame::Error { code, message } => Err(CoucouError::Unauthorized(format!(
@@ -356,29 +360,7 @@ impl CoucouNode {
         remote_addr: &EndpointAddr,
         frame: &WireFrame,
     ) -> Result<WireFrame> {
-        let conn = self
-            .endpoint
-            .connect(remote_addr.clone(), COUCOU_ALPN)
-            .await
-            .map_err(|e| CoucouError::Transport(format!("iroh connect failed: {e}")))?;
-
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| CoucouError::Transport(format!("open_bi failed: {e}")))?;
-
-        let bytes = encode_wire_frame(frame, MAX_FRAME_BYTES)?;
-        send.write_all(&bytes)
-            .await
-            .map_err(|e| CoucouError::Transport(format!("stream write failed: {e}")))?;
-        send.finish()
-            .map_err(|e| CoucouError::Transport(format!("stream finish failed: {e}")))?;
-
-        let resp_bytes = recv
-            .read_to_end(MAX_FRAME_BYTES + 4)
-            .await
-            .map_err(|e| CoucouError::Transport(format!("stream read failed: {e}")))?;
-        decode_wire_frame(&resp_bytes, MAX_FRAME_BYTES)
+        send_frame_on_endpoint(&self.endpoint, remote_addr, frame).await
     }
 
     pub async fn shutdown(self) {
@@ -493,7 +475,7 @@ async fn handle_connection(
                         message: "admin role required".into(),
                     }
                 } else {
-                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), cmd, now)
+                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), cmd, now).await
                 }
             }
             _ => WireFrame::Error {
@@ -603,8 +585,37 @@ fn handle_voice_envelope(
     WireFrame::DeliveryAck(ack)
 }
 
+async fn send_frame_on_endpoint(
+    endpoint: &Endpoint,
+    remote_addr: &EndpointAddr,
+    frame: &WireFrame,
+) -> Result<WireFrame> {
+    let conn = endpoint
+        .connect(remote_addr.clone(), COUCOU_ALPN)
+        .await
+        .map_err(|e| CoucouError::Transport(format!("iroh connect failed: {e}")))?;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CoucouError::Transport(format!("open_bi failed: {e}")))?;
+
+    let bytes = encode_wire_frame(frame, MAX_FRAME_BYTES)?;
+    send.write_all(&bytes)
+        .await
+        .map_err(|e| CoucouError::Transport(format!("stream write failed: {e}")))?;
+    send.finish()
+        .map_err(|e| CoucouError::Transport(format!("stream finish failed: {e}")))?;
+
+    let resp_bytes = recv
+        .read_to_end(MAX_FRAME_BYTES + 4)
+        .await
+        .map_err(|e| CoucouError::Transport(format!("stream read failed: {e}")))?;
+    decode_wire_frame(&resp_bytes, MAX_FRAME_BYTES)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn handle_admin_command(
+async fn handle_admin_command(
     store: &Arc<Mutex<CoucouStore>>,
     endpoint: &Endpoint,
     identity: &DeviceIdentity,
@@ -613,6 +624,28 @@ fn handle_admin_command(
     cmd: AdminCommand,
     now: i64,
 ) -> WireFrame {
+    // Handle async Box <-> Box pairing before acquiring the synchronous MutexGuard.
+    if let AdminCommand::AcceptInvite {
+        inviter_iroh_addr_json,
+        invite_uri,
+        color,
+    } = cmd
+    {
+        let res = accept_invite_from_box_admin(
+            store,
+            endpoint,
+            identity,
+            device_kind,
+            admin_tx,
+            &inviter_iroh_addr_json,
+            &invite_uri,
+            color,
+            now,
+        )
+        .await;
+        return WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())));
+    }
+
     let st = match lock_store(store) {
         Ok(s) => s,
         Err(e) => {
@@ -640,6 +673,7 @@ fn handle_admin_command(
                             node_id: p.node_id,
                             display_name: p.display_name,
                             role: p.role,
+                            device_kind: p.device_kind,
                             color: p.color,
                             card_uid,
                             has_spoken_name,
@@ -725,6 +759,79 @@ fn handle_admin_command(
             })();
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
         }
+        AdminCommand::AcceptInvite { .. } => unreachable!("handled before lock"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_invite_from_box_admin(
+    store: &Arc<Mutex<CoucouStore>>,
+    endpoint: &Endpoint,
+    identity: &DeviceIdentity,
+    device_kind: DeviceKind,
+    admin_tx: Option<&mpsc::UnboundedSender<AdminHookEvent>>,
+    inviter_iroh_addr_json: &str,
+    invite_uri: &str,
+    color: ContactColor,
+    now: i64,
+) -> Result<AdminResult> {
+    let inviter_addr: EndpointAddr = serde_json::from_str(inviter_iroh_addr_json)
+        .map_err(|e| CoucouError::Protocol(format!("invalid inviter addr: {e}")))?;
+    let invite = InvitePayload::from_uri(invite_uri)?;
+    if invite.inviter_card.node_id == identity.node_id() {
+        return Err(CoucouError::Protocol(
+            "impossible de connecter une boîte à elle-même".into(),
+        ));
+    }
+    let box_name = {
+        let st = lock_store(store)?;
+        st.get_settings()?.box_name
+    };
+    let invitee_card = identity.signed_card(box_name, device_kind);
+    let resp = send_frame_on_endpoint(
+        endpoint,
+        &inviter_addr,
+        &WireFrame::InviteAccept {
+            token: invite.token,
+            invitee_card,
+        },
+    )
+    .await?;
+
+    match resp {
+        WireFrame::InviteAccepted {
+            inviter_card,
+            assigned_role,
+        } => {
+            inviter_card.verify()?;
+            if inviter_card.node_id != invite.inviter_card.node_id {
+                return Err(CoucouError::Unauthorized(
+                    "inviter identity mismatch".into(),
+                ));
+            }
+            {
+                let st = lock_store(store)?;
+                st.upsert_peer(&inviter_card, assigned_role, color, now)?;
+            }
+            if let Some(tx) = admin_tx {
+                let _ = tx.send(AdminHookEvent::PeerAddrLearned {
+                    peer_node_id: inviter_card.node_id,
+                    addr_json: inviter_iroh_addr_json.to_string(),
+                });
+            }
+            Ok(AdminResult::InviteAccepted {
+                peer_node_id: inviter_card.node_id,
+                display_name: inviter_card.display_name,
+                role: assigned_role,
+                device_kind: inviter_card.device_kind,
+            })
+        }
+        WireFrame::Error { code, message } => Err(CoucouError::Unauthorized(format!(
+            "invite rejected ({code}): {message}"
+        ))),
+        other => Err(CoucouError::Protocol(format!(
+            "unexpected invite response: {other:?}"
+        ))),
     }
 }
 

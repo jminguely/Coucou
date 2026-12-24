@@ -1,5 +1,106 @@
 import SwiftUI
 
+/// Pure SwiftUI vector cuckoo-clock / birdhouse mark matching `scripts/generate-branding.swift`.
+/// Crisp at every scale (24 pt toolbar mark to 120 pt hero emblem) with adaptive Light/Dark ink
+/// and the signature Coquelicot (`#F2573D`) precision center dot.
+struct CoucouBrandMarkView: View {
+    var size: CGFloat = 28
+    var primaryColor: Color = CoucouTheme.inkPrimary
+    var accentColor: Color = CoucouTheme.talkRedFill
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let h = min(canvasSize.width, canvasSize.height)
+            let cx = canvasSize.width * 0.5
+            let cy = canvasSize.height * 0.5
+            func pt(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+                // Flip Y relative to CoreGraphics (+v is up in generate-branding.swift)
+                CGPoint(x: cx + u * h, y: cy - v * h)
+            }
+
+            let strokeWidth = h * 0.128
+            let style = StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
+
+            let leftEave = pt(-0.435, 0.115)
+            let rightEave = pt(0.435, 0.115)
+            let apexVertex = pt(0.0, 0.445)
+            let apexRadius = h * 0.115
+
+            let wallX: CGFloat = 0.295
+            let roofSlopeAtWall: CGFloat = 0.445 - (wallX / 0.435) * (0.445 - 0.115)
+            let baseY: CGFloat = -0.250
+            let cornerRadius = h * 0.155
+
+            var roof = Path()
+            roof.move(to: leftEave)
+            roof.addArc(tangent1End: apexVertex, tangent2End: rightEave, radius: apexRadius)
+            roof.addLine(to: rightEave)
+            ctx.stroke(roof, with: .color(primaryColor), style: style)
+
+            var walls = Path()
+            walls.move(to: pt(-wallX, roofSlopeAtWall))
+            walls.addArc(tangent1End: pt(-wallX, baseY), tangent2End: pt(0.0, baseY), radius: cornerRadius)
+            walls.addArc(tangent1End: pt(wallX, baseY), tangent2End: pt(wallX, roofSlopeAtWall), radius: cornerRadius)
+            walls.addLine(to: pt(wallX, roofSlopeAtWall))
+            ctx.stroke(walls, with: .color(primaryColor), style: style)
+
+            var pendulum = Path()
+            pendulum.move(to: pt(0.0, baseY))
+            pendulum.addLine(to: pt(0.0, -0.435))
+            ctx.stroke(pendulum, with: .color(primaryColor), style: style)
+
+            let dotCenter = pt(0.0, 0.030)
+            let dotRadius = h * 0.078
+            let dotRect = CGRect(
+                x: dotCenter.x - dotRadius,
+                y: dotCenter.y - dotRadius,
+                width: dotRadius * 2,
+                height: dotRadius * 2
+            )
+            ctx.fill(Path(ellipseIn: dotRect), with: .color(accentColor))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Generous Helvet studio tactile squircle housing the vector Coucou mark
+/// (anodized obsidian casing + Swiss Ivory cuckoo-clock + Coquelicot center dot).
+struct CoucouHeroEmblem: View {
+    var size: CGFloat = 84
+
+    var body: some View {
+        let radius = size * 0.24
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.185, green: 0.195, blue: 0.220),
+                            Color(red: 0.105, green: 0.112, blue: 0.128),
+                            Color(red: 0.068, green: 0.072, blue: 0.085),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: size * 0.14, y: size * 0.07)
+
+            CoucouBrandMarkView(
+                size: size * 0.62,
+                primaryColor: Color(red: 0.972, green: 0.968, blue: 0.955),
+                accentColor: CoucouTheme.talkRedFill
+            )
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Signature "Jouet Tactile" avatar framed by a 12-dot LED ring in the contact's calibrated color.
 struct CoucouHaloAvatar: View {
     let name: String

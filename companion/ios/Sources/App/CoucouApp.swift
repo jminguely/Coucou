@@ -1,8 +1,13 @@
+import BackgroundTasks
 import SwiftUI
 
 @main
 struct CoucouApp: App {
     @State private var store = CoucouAppStore()
+
+    init() {
+        CoucouNotificationManager.shared.configure()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -14,6 +19,10 @@ struct CoucouApp: App {
                 }
             }
             .tint(CoucouTheme.inkPrimary)
+        }
+        .backgroundTask(.appRefresh(CoucouNotificationManager.backgroundRefreshTaskID)) {
+            CoucouNotificationManager.shared.scheduleBackgroundRefresh()
+            await store.performBackgroundSync()
         }
     }
 }

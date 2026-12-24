@@ -13,6 +13,7 @@ struct BoxDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedContactForNfc: FamilyContactItem?
     @State private var showInviteSheet = false
+    @State private var showConnectBoxSheet = false
     @State private var showWifiSheet = false
     @State private var showDeleteConfirm = false
     @State private var showRenameAlert = false
@@ -76,13 +77,25 @@ struct BoxDetailView: View {
                                 HStack(spacing: 12) {
                                     CoucouHaloAvatar(name: contact.name, color: contact.color, size: 42)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(contact.name)
-                                            .font(.headline)
-                                            .fontDesign(.rounded)
-                                            .foregroundStyle(CoucouTheme.inkPrimary)
-                                        Text(contact.hasNfcCard ? "Carte photo prête • \(contact.color.frenchName)" : "Pas encore de carte photo")
-                                            .font(.footnote)
-                                            .foregroundStyle(contact.hasNfcCard ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
+                                        HStack(spacing: 6) {
+                                            Text(contact.name)
+                                                .font(.headline)
+                                                .fontDesign(.rounded)
+                                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                            if contact.isBox {
+                                                Image(systemName: "radio.fill")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                                                    .accessibilityLabel("Boîte Coucou")
+                                            }
+                                        }
+                                        Text(
+                                            contact.hasNfcCard
+                                                ? "\(contact.isBox ? "Boîte • " : "")Carte photo prête • \(contact.color.frenchName)"
+                                                : "\(contact.isBox ? "Boîte • " : "")Toucher pour associer une carte photo"
+                                        )
+                                        .font(.footnote)
+                                        .foregroundStyle(contact.hasNfcCard ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
                                     }
                                     Spacer()
                                     Image(systemName: contact.hasNfcCard ? "checkmark.circle.fill" : "plus.circle.fill")
@@ -99,6 +112,15 @@ struct BoxDetailView: View {
                             Label("Inviter un proche ou un autre parent", systemImage: "person.badge.plus")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        Button {
+                            showConnectBoxSheet = true
+                        } label: {
+                            Label("Connecter une autre boîte Coucou", systemImage: "radio.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.listenGreenGlyph)
                         }
                         .listRowBackground(CoucouTheme.surface)
                     }
@@ -260,6 +282,9 @@ struct BoxDetailView: View {
                 }
                 .sheet(isPresented: $showInviteSheet) {
                     InviteRelativeSheet(store: store, boxID: boxID, boxName: box.name, isSimulated: box.simPort != nil)
+                }
+                .sheet(isPresented: $showConnectBoxSheet) {
+                    ConnectRemoteBoxSheet(store: store, boxID: boxID, boxName: box.name)
                 }
                 .sheet(isPresented: $showWifiSheet) {
                     ChangeWifiSheet(boxName: box.name)
@@ -658,6 +683,141 @@ private struct InviteRelativeSheet: View {
         let ctx = CIContext()
         guard let cgImage = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+}
+
+/// Connects this managed Coucou box directly to another Coucou box over `iroh` P2P
+/// so children can send voices directly from box to box with a dedicated NFC photo card.
+private struct ConnectRemoteBoxSheet: View {
+    @Bindable var store: CoucouAppStore
+    let boxID: UUID
+    let boxName: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var inviteLink = ""
+    @State private var showCameraScanner = false
+    @State private var isConnecting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Connecter une autre boîte")
+                        .font(.title2.bold())
+                        .fontDesign(.rounded)
+                        .foregroundStyle(CoucouTheme.inkPrimary)
+
+                    Text("Sur le téléphone de l’autre boîte (ex. un cousin ou les grands-parents), ouvrez ses Réglages → « Inviter un proche » puis scannez son QR code ou collez le lien ici.")
+                        .font(.subheadline)
+                        .foregroundStyle(CoucouTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "powerplug.fill")
+                            .foregroundStyle(CoucouTheme.listenGreenGlyph)
+                            .padding(.top, 2)
+                        Text("Les deux boîtes doivent être branchées sur secteur pendant la connexion. Une fois reliées, vous pourrez leur associer une carte photo NFC.")
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.hairline))
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(CoucouTheme.talkRedGlyph)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            showCameraScanner = true
+                        } label: {
+                            Label("Scanner QR", systemImage: "qrcode.viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(CoucouTheme.bleBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                inviteLink = clip
+                                errorMessage = nil
+                            }
+                        } label: {
+                            Label("Coller le lien", systemImage: "doc.on.clipboard")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    TextField("coucou://invite/v1?p=…&addr=…", text: $inviteLink)
+                        .font(.caption.monospaced())
+                        .padding(14)
+                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                    Button {
+                        Task { await connect() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isConnecting { ProgressView().tint(.white) }
+                            Text(isConnecting ? "Connexion de \(boxName)…" : "Connecter les deux boîtes")
+                                .font(.headline)
+                                .fontDesign(.rounded)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(inviteLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
+                    .padding(.top, 8)
+                }
+                .padding(24)
+            }
+            .background(CoucouTheme.canvas.ignoresSafeArea())
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Fermer") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showCameraScanner) {
+                QRCodeScannerSheet(
+                    title: "QR de l’autre boîte",
+                    subtitle: "Scannez l’invitation générée par l’autre boîte Coucou.",
+                    expectedPrefix: "coucou://invite/v1?"
+                ) { scanned in
+                    inviteLink = scanned
+                    errorMessage = nil
+                }
+            }
+        }
+    }
+
+    private func connect() async {
+        errorMessage = nil
+        isConnecting = true
+        defer { isConnecting = false }
+        do {
+            _ = try await store.connectRemoteBox(boxID: boxID, rawInviteURI: inviteLink)
+            dismiss()
+        } catch {
+            errorMessage = error.coucouFriendlyMessage
+        }
     }
 }
 

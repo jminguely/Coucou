@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     CoucouError, Result,
-    crypto::{DeliveryAck, PeerIdentityCard, VoiceEnvelope},
+    crypto::{DeliveryAck, DeviceKind, PeerIdentityCard, VoiceEnvelope},
 };
 
 /// ALPN protocol identifier for Coucou over `iroh` QUIC.
@@ -229,6 +229,16 @@ pub enum AdminCommand {
     CreateInvite {
         intended_role: PeerRole,
     },
+    /// Instructs this box to accept an invitation from another Coucou box (Box <-> Box P2P pairing).
+    AcceptInvite {
+        inviter_iroh_addr_json: String,
+        invite_uri: String,
+        color: ContactColor,
+    },
+}
+
+fn default_device_kind_phone() -> DeviceKind {
+    DeviceKind::Phone
 }
 
 /// Summary of a paired contact returned to a box Admin over `iroh`.
@@ -240,6 +250,8 @@ pub struct AdminContactInfo {
     pub color: ContactColor,
     pub card_uid: Option<String>,
     pub has_spoken_name: bool,
+    #[serde(default = "default_device_kind_phone")]
+    pub device_kind: DeviceKind,
 }
 
 /// Result returned by a Coucou box for an `AdminCommand`.
@@ -259,6 +271,12 @@ pub enum AdminResult {
     NfcPairingStarted,
     InviteCreated {
         invite_uri: String,
+    },
+    InviteAccepted {
+        peer_node_id: [u8; 32],
+        display_name: String,
+        role: PeerRole,
+        device_kind: DeviceKind,
     },
     Error(String),
 }

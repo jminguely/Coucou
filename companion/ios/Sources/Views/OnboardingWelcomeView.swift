@@ -1,6 +1,10 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// First-launch zero-account welcome screen (`PRODUCT.md` Journey 1).
+/// First-launch zero-account welcome screen with generous Helvet vector cuckoo-clock branding
+/// and crystal-clear entry points for a first parent, second parent, or invited relative.
 struct OnboardingWelcomeView: View {
     @Bindable var store: CoucouAppStore
     @State private var firstName: String = ""
@@ -16,25 +20,28 @@ struct OnboardingWelcomeView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        CoucouRingBadge()
+                VStack(alignment: .leading, spacing: 26) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        CoucouHeroEmblem(size: 84)
+
                         Text("Bienvenue sur Coucou")
                             .font(.largeTitle.bold())
                             .fontDesign(.rounded)
                             .foregroundStyle(CoucouTheme.inkPrimary)
-                        Text("Vos messages vocaux restent uniquement dans votre famille, sur vos boîtes et vos téléphones. Aucun compte, aucun serveur.")
+
+                        Text("Des messages vocaux doux et chiffrés, directement entre vos téléphones et les boîtes de la famille. Sans compte et sans serveur.")
                             .font(.body)
                             .foregroundStyle(CoucouTheme.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, 12)
+                    .padding(.top, 16)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Votre prénom")
+                        Text("Comment vos enfants vous appellent ?")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(CoucouTheme.inkPrimary)
-                        TextField("Ex. Maman, Tonton, Mamie…", text: $firstName)
+
+                        TextField("Ex. Maman, Papa, Mamie, Tonton…", text: $firstName)
                             .textContentType(.givenName)
                             .focused($nameFocused)
                             .onChange(of: firstName) { _, newValue in
@@ -43,20 +50,21 @@ struct OnboardingWelcomeView: View {
                                 }
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 14)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.vertical, 15)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .stroke(showNameHint ? CoucouTheme.talkRedGlyph : CoucouTheme.hairline, lineWidth: showNameHint ? 1.5 : 1)
                             )
+
                         if showNameHint {
-                            Text("Indiquez d’abord votre prénom pour continuer.")
+                            Text("Indiquez votre prénom ou surnom pour continuer.")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(CoucouTheme.talkRedGlyph)
                         }
                     }
 
-                    VStack(spacing: 12) {
+                    VStack(spacing: 14) {
                         Button {
                             if trimmedName.isEmpty {
                                 showNameHint = true
@@ -68,24 +76,28 @@ struct OnboardingWelcomeView: View {
                             HStack(spacing: 14) {
                                 Image(systemName: "radio.fill")
                                     .font(.title3.weight(.semibold))
-                                    .frame(width: 40, height: 40)
+                                    .frame(width: 44, height: 44)
                                     .background(Color.white.opacity(0.22), in: Circle())
-                                VStack(alignment: .leading, spacing: 2) {
+
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text("Installer une nouvelle boîte")
                                         .font(.headline)
                                         .fontDesign(.rounded)
-                                    Text("Brancher, maintenir 5 s et confirmer les 2 couleurs")
+                                    Text("Vous avez une boîte Coucou neuve à brancher devant vous")
                                         .font(.footnote)
                                         .opacity(0.92)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Spacer()
+
+                                Spacer(minLength: 4)
+
                                 Image(systemName: "chevron.right")
                                     .font(.subheadline.weight(.semibold))
                             }
                             .foregroundStyle(.white)
-                            .padding(16)
-                            .frame(maxWidth: .infinity, minHeight: 68)
-                            .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(18)
+                            .frame(maxWidth: .infinity, minHeight: 76)
+                            .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
                         .buttonStyle(.plain)
 
@@ -101,27 +113,31 @@ struct OnboardingWelcomeView: View {
                                 Image(systemName: "qrcode.viewfinder")
                                     .font(.title3.weight(.semibold))
                                     .foregroundStyle(CoucouTheme.listenGreenGlyph)
-                                    .frame(width: 40, height: 40)
+                                    .frame(width: 44, height: 44)
                                     .background(CoucouTheme.surfaceSubtle, in: Circle())
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("J’ai reçu une invitation")
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Rejoindre une boîte existante")
                                         .font(.headline)
                                         .fontDesign(.rounded)
                                         .foregroundStyle(CoucouTheme.inkPrimary)
-                                    Text("Scanner un QR code ou ouvrir un lien familial")
+                                    Text("Autre parent, Mamie, Papi ou proche avec un QR code ou un lien")
                                         .font(.footnote)
                                         .foregroundStyle(CoucouTheme.inkSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Spacer()
+
+                                Spacer(minLength: 4)
+
                                 Image(systemName: "chevron.right")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(CoucouTheme.inkTertiary)
                             }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, minHeight: 68)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(18)
+                            .frame(maxWidth: .infinity, minHeight: 76)
+                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
                                     .stroke(CoucouTheme.hairline, lineWidth: 1)
                             )
                         }
@@ -152,75 +168,110 @@ struct JoinInviteSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Rejoindre une famille")
-                    .font(.title2.bold())
-                    .fontDesign(.rounded)
-                Text("Scannez le QR code d’invitation ou collez le lien tout-en-un généré par la boîte Coucou.")
-                    .foregroundStyle(CoucouTheme.inkSecondary)
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(CoucouTheme.talkRedGlyph)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        showCameraScanner = true
-                    } label: {
-                        Label("Scanner QR", systemImage: "qrcode.viewfinder")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(CoucouTheme.bleBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        if let clip = UIPasteboard.general.string {
-                            inviteLink = clip
-                            errorMessage = nil
-                        }
-                    } label: {
-                        Label("Coller le lien", systemImage: "doc.on.clipboard")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(CoucouTheme.inkPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                TextField("coucou://invite/v1?p=…&addr=…", text: $inviteLink)
-                    .font(.caption.monospaced())
-                    .padding(14)
-                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
-
-                Spacer()
-
-                Button {
-                    Task { await acceptInvite() }
-                } label: {
-                    HStack {
-                        if isPairing { ProgressView().tint(.white) }
-                        Text(isPairing ? "Connexion P2P sécurisée…" : "Accepter l’invitation")
-                            .font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 12) {
+                        CoucouBrandMarkView(size: 30)
+                        Text("Rejoindre une boîte")
+                            .font(.title2.bold())
                             .fontDesign(.rounded)
+                            .foregroundStyle(CoucouTheme.inkPrimary)
                     }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    Text("Scannez le QR code d’invitation ou collez le lien envoyé par le parent qui a installé la boîte.")
+                        .font(.subheadline)
+                        .foregroundStyle(CoucouTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label {
+                            Text("Demandez au parent d’ouvrir la boîte → Réglages (⚙️) → « Inviter un proche ou un autre parent ».")
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "1.circle.fill")
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        }
+
+                        Label {
+                            Text("La boîte doit être branchée sur secteur pendant ces quelques secondes de connexion sécurisée.")
+                                .font(.footnote)
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "2.circle.fill")
+                                .foregroundStyle(CoucouTheme.listenGreenGlyph)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CoucouTheme.hairline))
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(CoucouTheme.talkRedGlyph)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(CoucouTheme.talkRedFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            showCameraScanner = true
+                        } label: {
+                            Label("Scanner QR", systemImage: "qrcode.viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(CoucouTheme.bleBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                inviteLink = clip
+                                errorMessage = nil
+                            }
+                        } label: {
+                            Label("Coller le lien", systemImage: "doc.on.clipboard")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    TextField("coucou://invite/v1?p=…&addr=…", text: $inviteLink)
+                        .font(.caption.monospaced())
+                        .padding(14)
+                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoucouTheme.hairline))
+
+                    Button {
+                        Task { await acceptInvite() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isPairing { ProgressView().tint(.white) }
+                            Text(isPairing ? "Connexion sécurisée à la boîte…" : "Rejoindre cette boîte")
+                                .font(.headline)
+                                .fontDesign(.rounded)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(inviteLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
+                    .padding(.top, 8)
                 }
-                .buttonStyle(.plain)
-                .disabled(inviteLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairing)
+                .padding(24)
             }
-            .padding(24)
             .background(CoucouTheme.canvas.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -248,33 +299,7 @@ struct JoinInviteSheet: View {
             try await store.acceptRealInviteURI(relativeName: relativeName, rawInviteURI: inviteLink)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = error.coucouFriendlyMessage
         }
-    }
-}
-
-private struct CoucouRingBadge: View {
-    var body: some View {
-        ZStack {
-            ForEach(0..<12, id: \.self) { index in
-                let angle = Angle.degrees(Double(index) * 30.0)
-                let color = CoucouContactColor.allCases[index % CoucouContactColor.allCases.count].uiColor
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
-                    .offset(y: -22)
-                    .rotationEffect(angle)
-            }
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(CoucouTheme.talkRedFill)
-                    .frame(width: 12, height: 12)
-                Circle()
-                    .fill(CoucouTheme.listenGreenFill)
-                    .frame(width: 12, height: 12)
-            }
-        }
-        .frame(width: 56, height: 56)
-        .accessibilityHidden(true)
     }
 }

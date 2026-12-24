@@ -1706,6 +1706,17 @@ impl CoucouCompanionClient {
         Ok(decode_audio_pcm_v1(&raw).unwrap_or_default())
     }
 
+    /// Persists an incoming message as played in SQLite so foreground/background sync
+    /// never resets it back to unread.
+    pub fn mark_message_played(&self, msg_id: String) -> Result<(), FfiError> {
+        let id = Uuid::parse_str(&msg_id).map_err(|e| FfiError::Protocol {
+            message: format!("invalid msg_id: {e}"),
+        })?;
+        let st = lock_store(&self.store)?;
+        st.mark_inbox_played(id, now_unix_secs())?;
+        Ok(())
+    }
+
     /// Runs the full zero-QR encrypted BLE onboarding flow over the simulator localhost TCP loopback
     /// (assuming the physical Green button confirms the 2-color SAS on the simulator).
     pub fn onboard_box_via_loopback(
@@ -1848,6 +1859,7 @@ impl CoucouCompanionClient {
                         node_id_hex: hex::encode(c.node_id),
                         display_name: c.display_name,
                         role: c.role.into(),
+                        device_kind: c.device_kind.into(),
                         color: c.color.into(),
                         card_uid: c.card_uid,
                         has_spoken_name: c.has_spoken_name,
@@ -2012,6 +2024,49 @@ impl CoucouCompanionClient {
             }),
         }
     }
+
+    /// Instructs a managed Coucou box to accept a one-time invite from another Coucou box
+    /// (direct Box <-> Box E2EE pairing, ready to bind to an NFC photo card).
+    pub fn admin_accept_invite(
+        &self,
+        box_iroh_addr_json: String,
+        inviter_iroh_addr_json: String,
+        invite_uri: String,
+        color: FfiContactColor,
+    ) -> Result<FfiPeerSummary, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let res = self.rt.block_on(self.node.send_admin_command(
+            &addr,
+            AdminCommand::AcceptInvite {
+                inviter_iroh_addr_json,
+                invite_uri,
+                color: color.into(),
+            },
+        ))?;
+        match res {
+            AdminResult::InviteAccepted {
+                peer_node_id,
+                display_name,
+                role,
+                device_kind,
+            } => Ok(FfiPeerSummary {
+                node_id_hex: hex::encode(peer_node_id),
+                display_name,
+                role: role.into(),
+                device_kind: device_kind.into(),
+                color,
+                is_revoked: false,
+            }),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2023,6 +2078,7 @@ pub struct FfiAdminContactInfo {
     pub node_id_hex: String,
     pub display_name: String,
     pub role: FfiPeerRole,
+    pub device_kind: FfiDeviceKind,
     pub color: FfiContactColor,
     pub card_uid: Option<String>,
     pub has_spoken_name: bool,

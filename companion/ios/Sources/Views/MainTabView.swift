@@ -1,131 +1,91 @@
 import SwiftUI
 
-/// Adaptive HIG shell (`DESIGN.md`):
-/// - Box Admins (>= 1 managed box) see a 2-tab iOS TabView (`Messages` + `Mes boîtes`).
-/// - Invited Relatives (e.g. Mamie with 0 boxes) see a clean single-stack `Messages` screen.
+/// Unified single-page Coucou home screen:
+/// - Global top bar with vector cuckoo-clock branding ("Coucou") and `+` add menu.
+/// - Generous, airy conversation cards for every paired box / family contact.
+/// - Box administration lives directly inside each box conversation via the top-right gear button (for Admins).
 struct MainTabView: View {
     @Bindable var store: CoucouAppStore
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        Group {
-            if store.managedBoxes.isEmpty {
-                NavigationStack {
-                    MessagesListView(store: store)
-                }
-            } else {
-                TabView {
-                    NavigationStack {
-                        MessagesListView(store: store)
-                    }
-                    .tabItem {
-                        Label("Messages", systemImage: "bubble.left.and.bubble.right.fill")
-                    }
-
-                    NavigationStack {
-                        BoxesListView(store: store)
-                    }
-                    .tabItem {
-                        Label("Mes boîtes", systemImage: "radio.fill")
-                    }
-                }
-                .tint(CoucouTheme.talkRedGlyph)
-            }
+        NavigationStack {
+            CoucouHomeView(store: store)
         }
         .task {
+            CoucouNotificationManager.shared.requestAuthorizationIfNeeded()
+            CoucouNotificationManager.shared.scheduleBackgroundRefresh()
             await store.runForegroundAutoSyncLoop()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await store.syncAll() }
+            } else if phase == .background {
+                CoucouNotificationManager.shared.scheduleBackgroundRefresh()
             }
         }
     }
 }
 
-struct MessagesListView: View {
+struct CoucouHomeView: View {
     @Bindable var store: CoucouAppStore
     @State private var showSetupSheet = false
     @State private var showJoinInviteSheet = false
-    @State private var showResetConfirm = false
+    @State private var contactPendingDelete: FamilyContactItem?
+
+    private var unreadSummaryText: String {
+        let total = store.totalUnreadCount
+        if total == 0 {
+            return store.conversations.count == 1
+                ? "Votre boîte familiale est à jour"
+                : "\(store.conversations.count) boîtes familiales à jour"
+        } else if total == 1 {
+            return "1 nouveau message vocal à écouter"
+        } else {
+            return "\(total) nouveaux messages vocaux à écouter"
+        }
+    }
 
     var body: some View {
-        List {
-            if store.conversations.isEmpty {
-                ContentUnavailableView {
-                    Label("Aucun message pour l’instant", systemImage: "waveform.circle")
-                        .fontDesign(.rounded)
-                } description: {
-                    Text("Ajoutez une boîte ou acceptez une invitation familiale pour commencer.")
-                }
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(store.conversations) { contact in
-                    NavigationLink {
-                        ConversationView(store: store, contactID: contact.id)
-                    } label: {
-                        HStack(spacing: 14) {
-                            CoucouHaloAvatar(
-                                name: contact.name,
-                                color: contact.color,
-                                size: 50,
-                                hasUnread: contact.unreadCount > 0
-                            )
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(contact.name)
-                                        .font(.headline)
-                                        .fontDesign(.rounded)
-                                        .foregroundStyle(CoucouTheme.inkPrimary)
-                                    Spacer()
-                                    if let last = contact.messages.last {
-                                        Text(last.createdAt, style: .time)
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(CoucouTheme.inkTertiary)
-                                    }
-                                }
-                                HStack(spacing: 6) {
-                                    if !contact.isOnline {
-                                        Label("Hors ligne", systemImage: "wifi.slash")
-                                            .font(.caption)
-                                            .foregroundStyle(CoucouTheme.statusOffline)
-                                    } else if let last = contact.messages.last {
-                                        Text(last.isIncoming ? "Vocal reçu • 0:\(String(format: "%02d", last.durationSeconds))" : "Vocal envoyé • 0:\(String(format: "%02d", last.durationSeconds))")
-                                            .font(.subheadline.monospacedDigit())
-                                            .foregroundStyle(CoucouTheme.inkSecondary)
-                                    } else {
-                                        Text("Prêt pour un premier coucou")
-                                            .font(.subheadline)
-                                            .foregroundStyle(CoucouTheme.inkSecondary)
-                                    }
-                                    Spacer()
-                                    if contact.unreadCount > 0 {
-                                        Text("\(contact.unreadCount)")
-                                            .font(.caption.bold().monospacedDigit())
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(CoucouTheme.listenGreenFill, in: Capsule())
-                                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if store.conversations.isEmpty {
+                    emptyHomeHero
+                } else {
+                    homeBrandHeader
+
+                    LazyVStack(spacing: 14) {
+                        ForEach(store.conversations) { contact in
+                            let isAdminBox = store.managedBoxes.contains(where: { $0.id == contact.id })
+                            NavigationLink {
+                                ConversationView(store: store, contactID: contact.id)
+                            } label: {
+                                CoucouConversationCard(contact: contact, isAdminBox: isAdminBox)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    contactPendingDelete = contact
+                                } label: {
+                                    Label("Retirer de cet iPhone", systemImage: "trash")
                                 }
                             }
                         }
-                        .padding(.vertical, 4)
                     }
-                    .listRowBackground(CoucouTheme.surface)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            store.removeConversation(contactID: contact.id)
-                        } label: {
-                            Label("Supprimer", systemImage: "trash")
-                        }
-                    }
+
+                    Text("Coucou \(store.appVersionLabel) • 100 % privé, sans serveur")
+                        .font(.caption)
+                        .foregroundStyle(CoucouTheme.inkTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 12)
                 }
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 32)
         }
-        .scrollContentBackground(.hidden)
-        .background(CoucouTheme.canvas)
-        .navigationTitle("Messages")
+        .background(CoucouTheme.canvas.ignoresSafeArea())
+        .navigationBarTitleDisplayMode(.inline)
         .refreshable {
             await store.syncAll()
         }
@@ -133,46 +93,61 @@ struct MessagesListView: View {
             await store.syncAll()
         }
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                HStack(spacing: 9) {
+                    CoucouBrandMarkView(size: 24)
+                    Text("Coucou")
+                        .font(.title3.bold())
+                        .fontDesign(.rounded)
+                        .foregroundStyle(CoucouTheme.inkPrimary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+            }
+
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        showJoinInviteSheet = true
-                    } label: {
-                        Label("Accepter une invitation (QR ou lien)", systemImage: "qrcode.viewfinder")
-                    }
-                    Button {
                         showSetupSheet = true
                     } label: {
-                        Label("Configurer une nouvelle boîte", systemImage: "radio.fill")
+                        Label("Installer une nouvelle boîte", systemImage: "radio.fill")
                     }
-                    Divider()
-                    Button(role: .destructive) {
-                        showResetConfirm = true
+                    Button {
+                        showJoinInviteSheet = true
                     } label: {
-                        Label("Réinitialiser l’app (tests)", systemImage: "arrow.counterclockwise")
+                        Label("Rejoindre avec une invitation (QR ou lien)", systemImage: "qrcode.viewfinder")
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)
                         .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Ajouter une boîte ou une invitation")
             }
         }
         .confirmationDialog(
-            "Tout effacer sur cet iPhone ?",
-            isPresented: $showResetConfirm,
+            "Retirer « \(contactPendingDelete?.name ?? "") » de cet iPhone ?",
+            isPresented: Binding(
+                get: { contactPendingDelete != nil },
+                set: { if !$0 { contactPendingDelete = nil } }
+            ),
             titleVisibility: .visible
         ) {
-            Button("Réinitialiser l’app", role: .destructive) {
-                store.resetAllLocalData()
+            Button("Retirer", role: .destructive) {
+                if let target = contactPendingDelete {
+                    store.removeConversation(contactID: target.id)
+                }
+                contactPendingDelete = nil
             }
-            Button("Annuler", role: .cancel) {}
+            Button("Annuler", role: .cancel) {
+                contactPendingDelete = nil
+            }
         } message: {
-            Text("Supprime les clés locales, boîtes et vocaux sur ce téléphone pour repartir à zéro.")
+            Text("Vous pourrez toujours rejoindre cette boîte à nouveau avec une invitation.")
         }
         .sheet(isPresented: $showSetupSheet) {
-            BoxSetupWizardView(store: store, ownerName: store.userFirstName)
+            BoxSetupWizardView(store: store, ownerName: store.userFirstName.isEmpty ? "Parent" : store.userFirstName)
         }
         .sheet(isPresented: $showJoinInviteSheet) {
             JoinInviteSheet(
@@ -181,74 +156,172 @@ struct MessagesListView: View {
             )
         }
     }
+
+    // MARK: - Generous Branded Header
+
+    private var homeBrandHeader: some View {
+        HStack(spacing: 16) {
+            CoucouHeroEmblem(size: 56)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.userFirstName.isEmpty ? "Vos messages" : "Bonjour \(store.userFirstName)")
+                    .font(.title2.bold())
+                    .fontDesign(.rounded)
+                    .foregroundStyle(CoucouTheme.inkPrimary)
+                Text(unreadSummaryText)
+                    .font(.subheadline)
+                    .foregroundStyle(
+                        store.totalUnreadCount > 0 ? CoucouTheme.listenGreenGlyph : CoucouTheme.inkSecondary
+                    )
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - Generous Empty State
+
+    private var emptyHomeHero: some View {
+        VStack(spacing: 22) {
+            CoucouHeroEmblem(size: 88)
+                .padding(.top, 28)
+
+            VStack(spacing: 8) {
+                Text("Aucune boîte connectée")
+                    .font(.title2.bold())
+                    .fontDesign(.rounded)
+                    .foregroundStyle(CoucouTheme.inkPrimary)
+                Text("Installez votre boîte Coucou ou scannez l’invitation envoyée par un parent pour échanger vos premiers vocaux.")
+                    .font(.body)
+                    .foregroundStyle(CoucouTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 12) {
+                Button {
+                    showSetupSheet = true
+                } label: {
+                    Label("Installer une nouvelle boîte", systemImage: "radio.fill")
+                        .font(.headline)
+                        .fontDesign(.rounded)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showJoinInviteSheet = true
+                } label: {
+                    Label("Rejoindre avec une invitation", systemImage: "qrcode.viewfinder")
+                        .font(.headline)
+                        .fontDesign(.rounded)
+                        .foregroundStyle(CoucouTheme.inkPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 54)
+                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(CoucouTheme.hairline, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+
+            Text("Coucou \(store.appVersionLabel) • 100 % privé, sans serveur")
+                .font(.caption)
+                .foregroundStyle(CoucouTheme.inkTertiary)
+                .padding(.top, 12)
+        }
+        .padding(.horizontal, 8)
+    }
 }
 
-struct BoxesListView: View {
-    @Bindable var store: CoucouAppStore
+private struct CoucouConversationCard: View {
+    let contact: FamilyContactItem
+    let isAdminBox: Bool
 
     var body: some View {
-        List {
-            ForEach(store.managedBoxes) { box in
-                NavigationLink {
-                    BoxDetailView(store: store, boxID: box.id)
-                } label: {
-                    HStack(spacing: 14) {
-                        CoucouHaloAvatar(name: box.name, color: .ciel, size: 48)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(box.name)
-                                .font(.headline)
-                                .fontDesign(.rounded)
-                                .foregroundStyle(CoucouTheme.inkPrimary)
-                            HStack(spacing: 10) {
-                                Label(
-                                    box.isOnline ? "Connectée (\(box.wifiSsid))" : "Hors ligne",
-                                    systemImage: box.isOnline ? "checkmark.circle.fill" : "wifi.slash"
-                                )
-                                .font(.caption)
-                                .foregroundStyle(box.isOnline ? CoucouTheme.statusOnline : CoucouTheme.statusOffline)
+        HStack(spacing: 14) {
+            CoucouHaloAvatar(
+                name: contact.name,
+                color: contact.color,
+                size: 56,
+                hasUnread: contact.unreadCount > 0
+            )
 
-                                if let fw = box.firmwareVersion {
-                                    Text("v\(fw)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(CoucouTheme.inkTertiary)
-                                }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(contact.name)
+                        .font(.headline)
+                        .fontDesign(.rounded)
+                        .foregroundStyle(CoucouTheme.inkPrimary)
+                        .lineLimit(1)
 
-                                if box.isQuietActive {
-                                    Label("Heures calmes", systemImage: "moon.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(CoucouTheme.statusQuiet)
-                                }
-                            }
-                        }
+                    Spacer(minLength: 4)
+
+                    if let last = contact.messages.last {
+                        Text(last.createdAt, style: .time)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(CoucouTheme.inkTertiary)
                     }
-                    .padding(.vertical, 4)
                 }
-                .listRowBackground(CoucouTheme.surface)
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button(role: .destructive) {
-                        store.removeBox(boxID: box.id)
-                    } label: {
-                        Label("Supprimer", systemImage: "trash")
+
+                HStack(spacing: 8) {
+                    if !contact.isOnline {
+                        Label("Hors ligne", systemImage: "wifi.slash")
+                            .font(.subheadline)
+                            .foregroundStyle(CoucouTheme.statusOffline)
+                    } else if let last = contact.messages.last {
+                        Label(
+                            last.isIncoming
+                                ? "Vocal reçu • 0:\(String(format: "%02d", last.durationSeconds))"
+                                : "Vocal envoyé • 0:\(String(format: "%02d", last.durationSeconds))",
+                            systemImage: last.isIncoming ? "waveform" : "arrow.up.circle.fill"
+                        )
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(
+                            contact.unreadCount > 0 ? CoucouTheme.inkPrimary : CoucouTheme.inkSecondary
+                        )
+                        .lineLimit(1)
+                    } else {
+                        Text("Prêt pour un premier coucou")
+                            .font(.subheadline)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if contact.unreadCount > 0 {
+                        Text("\(contact.unreadCount)")
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(CoucouTheme.listenGreenFill, in: Capsule())
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(CoucouTheme.inkTertiary)
                     }
                 }
             }
-
-            Section {} footer: {
-                Text("Coucou App \(store.appVersionLabel) • 100 % privé, sans serveur cloud")
-                    .font(.caption)
-                    .foregroundStyle(CoucouTheme.inkTertiary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 8)
-            }
         }
-        .scrollContentBackground(.hidden)
-        .background(CoucouTheme.canvas)
-        .navigationTitle("Mes boîtes")
-        .refreshable {
-            await store.refreshAllManagedBoxes()
-        }
-        .task {
-            await store.refreshAllManagedBoxes()
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 15)
+        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(
+                    contact.unreadCount > 0
+                        ? CoucouTheme.listenGreenFill.opacity(0.42)
+                        : CoucouTheme.hairline,
+                    lineWidth: contact.unreadCount > 0 ? 1.5 : 1
+                )
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(isAdminBox ? "Ouvrir la conversation et les réglages de la boîte" : "Ouvrir la conversation")
     }
 }

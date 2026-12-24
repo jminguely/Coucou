@@ -8,7 +8,7 @@ options:
 settings:
   base:
     DEVELOPMENT_TEAM: "7Q735N778K"
-    MARKETING_VERSION: "0.1.0"
+    MARKETING_VERSION: "0.3.0"
     CURRENT_PROJECT_VERSION: "7"
     SWIFT_VERSION: "5.10"
     GENERATE_INFOPLIST_FILE: YES
@@ -28,6 +28,15 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - ch.helvet.coucou.refresh
     dependencies:
       - framework: Frameworks/CoucouFFI.xcframework
         embed: false

@@ -15,6 +15,7 @@ import UIKit
 struct ConversationView: View {
     @Bindable var store: CoucouAppStore
     let contactID: UUID
+    @Environment(\.dismiss) private var dismiss
 
     private enum RecordMode: Equatable {
         case idle
@@ -37,6 +38,10 @@ struct ConversationView: View {
 
     private var contact: FamilyContactItem? {
         store.conversations.first(where: { $0.id == contactID })
+    }
+
+    private var isManagedBox: Bool {
+        store.managedBoxes.contains(where: { $0.id == contactID })
     }
 
     private var isRecording: Bool {
@@ -143,7 +148,24 @@ struct ConversationView: View {
         .background(CoucouTheme.canvas)
         .navigationTitle(contact?.name ?? "Conversation")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            if isManagedBox {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        BoxDetailView(store: store, boxID: contactID)
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Réglages de la boîte")
+                }
+            }
+        }
+        .onChange(of: contact == nil) { _, gone in
+            if gone { dismiss() }
+        }
         .onDisappear {
             cancelRecording(silent: true)
             IOSVoiceAudioEngine.shared.stopPlayback()

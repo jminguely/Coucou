@@ -15,11 +15,17 @@ use coucou_core::audio::SAMPLE_RATE_HZ;
 #[cfg(target_os = "linux")]
 use crate::hal::{AudioHal, SystemPrompt};
 
-/// Scales mono `i16` PCM samples cleanly by `volume_pct` (`0..=100`).
+/// Calibrated bedroom loudness ceiling for MAX98357A (3 W class-D) + 5 W 4 Ω speaker:
+/// `100 %` on the parent volume slider equals `20 %` linear full-scale (comfortable max in a bedroom),
+/// with a smooth perceptual power curve (`^1.5`) below 100 % for gentle nighttime control.
+pub const MAX_DIGITAL_VOLUME_SCALE: f64 = 0.20;
+
+/// Scales mono `i16` PCM samples using the calibrated bedroom loudness curve (`0..=100`).
 pub fn scale_pcm_volume(pcm: &[i16], volume_pct: u8) -> Vec<i16> {
-    let pct = i32::from(volume_pct.min(100));
+    let norm = f64::from(volume_pct.min(100)) / 100.0;
+    let gain = MAX_DIGITAL_VOLUME_SCALE * norm.powf(1.5);
     pcm.iter()
-        .map(|&s| ((i32::from(s) * pct) / 100) as i16)
+        .map(|&s| (f64::from(s) * gain).round().clamp(-32_767.0, 32_767.0) as i16)
         .collect()
 }
 
@@ -223,7 +229,13 @@ mod tests {
     #[test]
     fn volume_scaler_caps_at_100_percent() {
         let pcm = vec![10_000i16, -20_000];
-        assert_eq!(scale_pcm_volume(&pcm, 50), vec![5_000, -10_000]);
-        assert_eq!(scale_pcm_volume(&pcm, 200), vec![10_000, -20_000]);
+        // 100% slider == calibrated 20% linear full-scale ceiling for MAX98357A bedroom comfort
+        assert_eq!(scale_pcm_volume(&pcm, 100), vec![2_000, -4_000]);
+        // Requesting > 100% caps strictly at 100%
+        assert_eq!(scale_pcm_volume(&pcm, 200), vec![2_000, -4_000]);
+        // 50% is perceptually quieter than 100% and > 0
+        let half = scale_pcm_volume(&pcm, 50);
+        assert!(half[0] > 0 && half[0] < 1_000);
+        assert_eq!(scale_pcm_volume(&pcm, 0), vec![0, 0]);
     }
 }
