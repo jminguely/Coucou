@@ -22,6 +22,8 @@ struct BoxDetailView: View {
     @State private var isUpdatingOta = false
     @State private var otaStatusMessage: String?
     @State private var otaStatusIsError = false
+    @State private var lastQuietStart: (Int, Int) = (20, 0)
+    @State private var lastQuietEnd: (Int, Int) = (7, 30)
 
     private var box: ManagedCoucouBox? {
         store.managedBoxes.first(where: { $0.id == boxID })
@@ -36,6 +38,117 @@ struct BoxDetailView: View {
                 }
             }
         )
+    }
+
+    private func isQuietEnabled(for box: ManagedCoucouBox) -> Bool {
+        (box.quietStartHour * 60 + box.quietStartMinute) != (box.quietEndHour * 60 + box.quietEndMinute)
+    }
+
+    private var quietEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { box.map(isQuietEnabled(for:)) ?? true },
+            set: { enabled in
+                guard let idx = store.managedBoxes.firstIndex(where: { $0.id == boxID }) else { return }
+                if enabled {
+                    let s = lastQuietStart
+                    let e = lastQuietEnd
+                    if s.0 * 60 + s.1 == e.0 * 60 + e.1 {
+                        store.managedBoxes[idx].quietStartHour = 20
+                        store.managedBoxes[idx].quietStartMinute = 0
+                        store.managedBoxes[idx].quietEndHour = 7
+                        store.managedBoxes[idx].quietEndMinute = 30
+                    } else {
+                        store.managedBoxes[idx].quietStartHour = s.0
+                        store.managedBoxes[idx].quietStartMinute = s.1
+                        store.managedBoxes[idx].quietEndHour = e.0
+                        store.managedBoxes[idx].quietEndMinute = e.1
+                    }
+                } else {
+                    let cur = store.managedBoxes[idx]
+                    if isQuietEnabled(for: cur) {
+                        lastQuietStart = (cur.quietStartHour, cur.quietStartMinute)
+                        lastQuietEnd = (cur.quietEndHour, cur.quietEndMinute)
+                    }
+                    store.managedBoxes[idx].quietStartHour = 0
+                    store.managedBoxes[idx].quietStartMinute = 0
+                    store.managedBoxes[idx].quietEndHour = 0
+                    store.managedBoxes[idx].quietEndMinute = 0
+                }
+                persistBoxSettings()
+            }
+        )
+    }
+
+    private var quietStartDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                let h = box?.quietStartHour ?? 20
+                let m = box?.quietStartMinute ?? 0
+                return Calendar.current.date(bySettingHour: h, minute: m, second: 0, of: Date()) ?? Date()
+            },
+            set: { newDate in
+                guard let idx = store.managedBoxes.firstIndex(where: { $0.id == boxID }) else { return }
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                let h = comps.hour ?? 20
+                let m = comps.minute ?? 0
+                store.managedBoxes[idx].quietStartHour = h
+                store.managedBoxes[idx].quietStartMinute = m
+                if !isQuietEnabled(for: store.managedBoxes[idx]) {
+                    let nudged = (h * 60 + m + 30) % (24 * 60)
+                    store.managedBoxes[idx].quietEndHour = nudged / 60
+                    store.managedBoxes[idx].quietEndMinute = nudged % 60
+                }
+                lastQuietStart = (store.managedBoxes[idx].quietStartHour, store.managedBoxes[idx].quietStartMinute)
+                lastQuietEnd = (store.managedBoxes[idx].quietEndHour, store.managedBoxes[idx].quietEndMinute)
+                persistBoxSettings()
+            }
+        )
+    }
+
+    private var quietEndDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                let h = box?.quietEndHour ?? 7
+                let m = box?.quietEndMinute ?? 30
+                return Calendar.current.date(bySettingHour: h, minute: m, second: 0, of: Date()) ?? Date()
+            },
+            set: { newDate in
+                guard let idx = store.managedBoxes.firstIndex(where: { $0.id == boxID }) else { return }
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                let h = comps.hour ?? 7
+                let m = comps.minute ?? 30
+                store.managedBoxes[idx].quietEndHour = h
+                store.managedBoxes[idx].quietEndMinute = m
+                if !isQuietEnabled(for: store.managedBoxes[idx]) {
+                    let nudged = (h * 60 + m + 30) % (24 * 60)
+                    store.managedBoxes[idx].quietEndHour = nudged / 60
+                    store.managedBoxes[idx].quietEndMinute = nudged % 60
+                }
+                lastQuietStart = (store.managedBoxes[idx].quietStartHour, store.managedBoxes[idx].quietStartMinute)
+                lastQuietEnd = (store.managedBoxes[idx].quietEndHour, store.managedBoxes[idx].quietEndMinute)
+                persistBoxSettings()
+            }
+        )
+    }
+
+    private func persistBoxSettings() {
+        guard let box else { return }
+        if let port = box.simPort {
+            #if DEBUG && targetEnvironment(simulator)
+            Task {
+                await SimBoxBridgeClient.updateSettings(
+                    port: port,
+                    maxVolumePct: Int(box.maxVolumePct),
+                    quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
+                    quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
+                )
+            }
+            #else
+            _ = port
+            #endif
+        } else {
+            Task { await store.saveRealBoxSettings(boxID: boxID) }
+        }
     }
 
     var body: some View {
@@ -134,7 +247,7 @@ struct BoxDetailView: View {
                         .listRowBackground(CoucouTheme.surface)
                     }
 
-                    Section("Volume et heures calmes") {
+                    Section {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text("Volume maximum")
@@ -146,37 +259,41 @@ struct BoxDetailView: View {
                             }
                             Slider(value: maxVolumeBinding, in: 20...100, step: 5) { editing in
                                 if !editing {
-                                    if let port = box.simPort {
-                                        #if DEBUG && targetEnvironment(simulator)
-                                        Task {
-                                            await SimBoxBridgeClient.updateSettings(
-                                                port: port,
-                                                maxVolumePct: Int(box.maxVolumePct),
-                                                quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
-                                                quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
-                                            )
-                                        }
-                                        #else
-                                        _ = port
-                                        #endif
-                                    } else {
-                                        Task { await store.saveRealBoxSettings(boxID: boxID) }
-                                    }
+                                    persistBoxSettings()
                                 }
                             }
                             .tint(CoucouTheme.listenGreenFill)
                         }
                         .listRowBackground(CoucouTheme.surface)
 
-                        HStack {
+                        Toggle(isOn: quietEnabledBinding) {
                             Label("Heures calmes", systemImage: "moon.fill")
                                 .foregroundStyle(CoucouTheme.statusQuiet)
-                            Spacer()
-                            Text("\(String(format: "%02d:%02d", box.quietStartHour, box.quietStartMinute)) – \(String(format: "%02d:%02d", box.quietEndHour, box.quietEndMinute))")
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(CoucouTheme.inkSecondary)
                         }
+                        .tint(CoucouTheme.statusQuiet)
                         .listRowBackground(CoucouTheme.surface)
+
+                        if isQuietEnabled(for: box) {
+                            DatePicker(
+                                "Début (extinction)",
+                                selection: quietStartDateBinding,
+                                displayedComponents: .hourAndMinute
+                            )
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .listRowBackground(CoucouTheme.surface)
+
+                            DatePicker(
+                                "Fin (réveil)",
+                                selection: quietEndDateBinding,
+                                displayedComponents: .hourAndMinute
+                            )
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                            .listRowBackground(CoucouTheme.surface)
+                        }
+                    } header: {
+                        Text("Volume et heures calmes")
+                    } footer: {
+                        Text("Pendant les heures calmes, l’anneau LED reste complètement éteint et les nouveaux messages attendent le matin sans sonner.")
                     }
 
                     Section("Connexion") {

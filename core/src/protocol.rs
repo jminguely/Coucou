@@ -249,6 +249,11 @@ pub enum AdminCommand {
     },
     /// Triggers an immediate Ed25519-verified OTA check & update on the box (skipping the 6 h/5 min waits).
     TriggerOtaUpdate,
+    /// Persists the parent's IANA timezone (e.g. `Europe/Zurich`) in `/data/timezone` so quiet hours
+    /// follow real local time & daylight saving even on read-only OverlayFS images.
+    SetTimezone {
+        tz_name: String,
+    },
 }
 
 /// Outcome of an admin-triggered OTA check on the Coucou box.

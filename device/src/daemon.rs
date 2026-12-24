@@ -7,8 +7,11 @@
 //! - Handles autonomous physical factory reset (`15s Red+Green` then `R -> G -> G -> R`)
 
 use std::fs;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coucou_core::{
@@ -65,15 +68,101 @@ pub fn read_hardware_serial() -> String {
         .unwrap_or_else(|| "coucou-generic-host".into())
 }
 
+/// Parses a `date +%z` offset string (e.g. `"+0100"`, `"+0200"`, `"-0500"`, `"+0530"`) into signed seconds.
+pub fn parse_utc_offset_hhmm(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() != 5 {
+        return None;
+    }
+    let sign: i64 = match s.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i64 = s[1..3].parse().ok()?;
+    let mins: i64 = s[3..5].parse().ok()?;
+    if hours > 14 || mins >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn read_configured_timezone(data_dir: Option<&Path>) -> Option<String> {
+    let path = data_dir?.join("timezone");
+    let raw = fs::read_to_string(path).ok()?;
+    let tz = raw.trim();
+    if tz.is_empty()
+        || tz.len() > 64
+        || tz.starts_with('/')
+        || tz.contains("..")
+        || !tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
+        return None;
+    }
+    Some(tz.to_string())
+}
+
+fn resolve_local_utc_offset_secs(data_dir: Option<&Path>) -> i64 {
+    let mut cmd = std::process::Command::new("date");
+    cmd.arg("+%z");
+    if let Some(tz) = read_configured_timezone(data_dir) {
+        cmd.env("TZ", tz);
+    }
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| parse_utc_offset_hhmm(&s))
+        .unwrap_or(0)
+}
+
 /// Production wall + monotonic clock implementing `ClockHal`.
+/// Resolves real local time (respecting `/data/timezone` if synced by the parent app, else OS `/etc/localtime`)
+/// with automatic winter/summer DST handling and a 60-second offset cache so the 50 Hz loop stays zero-overhead.
 pub struct SystemClockHal {
     boot: Instant,
+    data_dir: Option<PathBuf>,
+    tz_offset_secs: AtomicI64,
+    last_tz_refresh_ms: AtomicU64,
 }
 
 impl Default for SystemClockHal {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl SystemClockHal {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
+        let initial_offset = resolve_local_utc_offset_secs(data_dir.as_deref());
         Self {
             boot: Instant::now(),
+            data_dir,
+            tz_offset_secs: AtomicI64::new(initial_offset),
+            last_tz_refresh_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Forces an immediate timezone offset refresh (e.g. right after the parent app syncs `/data/timezone`).
+    pub fn force_refresh_timezone(&self) {
+        let offset = resolve_local_utc_offset_secs(self.data_dir.as_deref());
+        self.tz_offset_secs.store(offset, Ordering::Relaxed);
+        self.last_tz_refresh_ms
+            .store(self.boot.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn cached_local_offset_secs(&self) -> i64 {
+        let now_ms = self.boot.elapsed().as_millis() as u64;
+        let last_ms = self.last_tz_refresh_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) >= 60_000 {
+            let offset = resolve_local_utc_offset_secs(self.data_dir.as_deref());
+            self.tz_offset_secs.store(offset, Ordering::Relaxed);
+            self.last_tz_refresh_ms.store(now_ms, Ordering::Relaxed);
+            offset
+        } else {
+            self.tz_offset_secs.load(Ordering::Relaxed)
         }
     }
 }
@@ -91,7 +180,8 @@ impl ClockHal for SystemClockHal {
     }
 
     fn local_minutes_since_midnight(&self) -> u16 {
-        let secs = self.now_utc_secs().rem_euclid(86_400);
+        let offset = self.cached_local_offset_secs();
+        let secs = (self.now_utc_secs() + offset).rem_euclid(86_400);
         (secs / 60) as u16
     }
 }
@@ -265,8 +355,14 @@ async fn run_linux_hardware_loop(
         net_store,
         addr_provider,
     );
-    let mut controller =
-        CoucouBoxController::new(identity, ctrl_store, leds, audio, ble, SystemClockHal::default())?;
+    let mut controller = CoucouBoxController::new(
+        identity,
+        ctrl_store,
+        leds,
+        audio,
+        ble,
+        SystemClockHal::new(Some(data_dir.to_path_buf())),
+    )?;
 
     let mut buttons = LinuxGpioButtons::open()?;
     let (nfc_tx, mut nfc_rx) = tokio::sync::mpsc::channel::<Option<String>>(8);
@@ -460,6 +556,10 @@ async fn run_linux_hardware_loop(
                             }
                         });
                     }
+                    AdminHookEvent::TimezoneUpdated(tz) => {
+                        controller.clock_mut().force_refresh_timezone();
+                        println!("  [ADMIN] Box timezone updated to '{tz}'");
+                    }
                 }
             }
             Some(uid_opt) = nfc_rx.recv() => {
@@ -592,5 +692,16 @@ mod tests {
         assert_eq!(b.next_delay(), Duration::from_secs(300));
         b.reset();
         assert_eq!(b.next_delay(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn utc_offset_parser_handles_positive_negative_and_invalid_offsets() {
+        assert_eq!(parse_utc_offset_hhmm("+0100\n"), Some(3600));
+        assert_eq!(parse_utc_offset_hhmm("+0200"), Some(7200));
+        assert_eq!(parse_utc_offset_hhmm("-0500"), Some(-18000));
+        assert_eq!(parse_utc_offset_hhmm("+0530"), Some(19800));
+        assert_eq!(parse_utc_offset_hhmm("+0000"), Some(0));
+        assert_eq!(parse_utc_offset_hhmm("UTC"), None);
+        assert_eq!(parse_utc_offset_hhmm("+2500"), None);
     }
 }

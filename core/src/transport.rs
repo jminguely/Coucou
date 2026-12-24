@@ -44,6 +44,7 @@ pub enum AdminHookEvent {
     TriggerOtaUpdate {
         reply_tx: tokio::sync::oneshot::Sender<AdminResult>,
     },
+    TimezoneUpdated(String),
 }
 
 /// Mode of `iroh` endpoint binding.
@@ -727,6 +728,30 @@ async fn handle_admin_command(
             Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
             Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
         },
+        AdminCommand::SetTimezone { tz_name } => {
+            let trimmed = tz_name.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && !trimmed.starts_with('/')
+                && !trimmed.contains("..")
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'));
+            if !valid {
+                WireFrame::AdminResult(AdminResult::Error("invalid IANA timezone".into()))
+            } else {
+                let tz_path = st.data_dir().join("timezone");
+                match crate::storage::write_file_atomic(&tz_path, trimmed.as_bytes()) {
+                    Ok(()) => {
+                        if let Some(tx) = admin_tx {
+                            let _ = tx.send(AdminHookEvent::TimezoneUpdated(trimmed.to_string()));
+                        }
+                        WireFrame::AdminResult(AdminResult::Ok)
+                    }
+                    Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
+                }
+            }
+        }
         AdminCommand::RevokePeer { peer_node_id } => match st.revoke_peer(&peer_node_id) {
             Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
             Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),

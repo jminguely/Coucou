@@ -413,6 +413,12 @@ public final class CoucouAppStore {
                 conversations[cIdx].name = state.boxName
                 conversations[cIdx].isOnline = true
             }
+            // Best-effort sync of the iPhone's IANA timezone (e.g. "Europe/Zurich") so quiet hours
+            // follow exact local wall-clock time & DST even on read-only OverlayFS images.
+            let tzName = TimeZone.current.identifier
+            _ = try? await Task.detached {
+                try client.adminSetTimezone(boxIrohAddrJson: addrJson, tzName: tzName)
+            }.value
             persistCachedPeers()
             lastSyncError = nil
         } catch {
@@ -480,6 +486,7 @@ public final class CoucouAppStore {
         let vol = UInt8(clamping: Int(box.maxVolumePct))
         let qStart = UInt16(box.quietStartHour * 60 + box.quietStartMinute)
         let qEnd = UInt16(box.quietEndHour * 60 + box.quietEndMinute)
+        let tzName = TimeZone.current.identifier
         _ = try? await Task.detached {
             try client.adminSetSettings(
                 boxIrohAddrJson: addrJson,
@@ -488,6 +495,7 @@ public final class CoucouAppStore {
                 quietStartMin: qStart,
                 quietEndMin: qEnd
             )
+            try? client.adminSetTimezone(boxIrohAddrJson: addrJson, tzName: tzName)
         }.value
     }
 

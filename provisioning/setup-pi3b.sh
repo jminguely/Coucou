@@ -33,6 +33,12 @@ for line in \
 done
 echo "i2c-dev" > /etc/modules-load.d/coucou-i2c.conf
 
+# Default system timezone to Europe/Zurich (automatically overridden per-box via /data/timezone from parent app)
+if [[ -f /usr/share/zoneinfo/Europe/Zurich ]]; then
+    ln -sf /usr/share/zoneinfo/Europe/Zurich /etc/localtime
+    echo "Europe/Zurich" > /etc/timezone
+fi
+
 echo "==> 3. Preparing /data directory tree (dedicated ext4 partition mountpoint)"
 mkdir -p /data/db /data/blobs/inbox /data/blobs/outbox /data/blobs/labels /data/identity /data/app/slot_a /data/app/slot_b /data/wifi
 chown -R coucou:coucou /data

@@ -1934,6 +1934,31 @@ impl CoucouCompanionClient {
         }
     }
 
+    /// Syncs the parent's IANA timezone (e.g. `Europe/Zurich`) to `/data/timezone` on the box
+    /// so quiet hours always match local wall-clock time + DST even on read-only OverlayFS images.
+    pub fn admin_set_timezone(
+        &self,
+        box_iroh_addr_json: String,
+        tz_name: String,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let res = self.rt.block_on(
+            self.node
+                .send_admin_command(&addr, AdminCommand::SetTimezone { tz_name }),
+        )?;
+        match res {
+            AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
     pub fn admin_update_contact(
         &self,
         box_iroh_addr_json: String,
