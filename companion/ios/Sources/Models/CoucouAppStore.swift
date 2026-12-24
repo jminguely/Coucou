@@ -621,6 +621,72 @@ public final class CoucouAppStore {
         return peer.displayName
     }
 
+    /// Lightweight GitHub Releases check (reads ~350-byte `manifest.json`) so the iPhone can
+    /// immediately show whether a newer signed OTA firmware is available for a box.
+    public func fetchLatestAvailableBoxVersion() async -> String? {
+        guard let url = URL(string: "https://github.com/jminguely/Coucou/releases/latest/download/manifest.json") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = obj["version"] as? String,
+              !version.isEmpty else {
+            return nil
+        }
+        return version
+    }
+
+    /// Compares two semantic version strings (e.g. `"0.3.0"` > `"0.2.0"`).
+    public static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        let a = candidate.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".").compactMap { Int($0) }
+        let b = current.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".").compactMap { Int($0) }
+        let count = max(a.count, b.count)
+        for i in 0..<count {
+            let va = i < a.count ? a[i] : 0
+            let vb = i < b.count ? b[i] : 0
+            if va != vb { return va > vb }
+        }
+        return false
+    }
+
+    /// Triggers an immediate Ed25519-verified OTA check & install on the Raspberry Pi 3B over `iroh`
+    /// (bypassing the background 6 h / 5 min idle timers).
+    public func triggerBoxOtaUpdate(boxID: UUID) async throws -> FfiOtaUpdateResult {
+        let boxName = managedBoxes.first(where: { $0.id == boxID })?.name ?? "La boîte Coucou"
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(
+                domain: "Coucou",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "\(boxName) est actuellement hors ligne. Branchez-la sur secteur et connectez-la au Wi-Fi pour la mettre à jour."]
+            )
+        }
+        return try await withThrowingTaskGroup(of: FfiOtaUpdateResult.self) { group in
+            group.addTask {
+                try await Task.detached {
+                    try client.adminTriggerOtaUpdate(boxIrohAddrJson: addrJson)
+                }.value
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(90))
+                throw NSError(
+                    domain: "Coucou",
+                    code: 408,
+                    userInfo: [NSLocalizedDescriptionKey: "La mise à jour prend plus de temps que prévu. Laissez \(boxName) branchée quelques instants puis actualisez."]
+                )
+            }
+            guard let first = try await group.next() else {
+                throw NSError(domain: "Coucou", code: 408, userInfo: [NSLocalizedDescriptionKey: "Délai dépassé."])
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
     /// Completely wipes local iPhone app data (SQLite, keys, sent audio, defaults) for a clean zero-terminal test run.
     public func resetAllLocalData() {
         rustClient = nil

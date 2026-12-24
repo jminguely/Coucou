@@ -18,6 +18,10 @@ struct BoxDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var showRenameAlert = false
     @State private var draftBoxName = ""
+    @State private var latestBoxVersion: String?
+    @State private var isUpdatingOta = false
+    @State private var otaStatusMessage: String?
+    @State private var otaStatusIsError = false
 
     private var box: ManagedCoucouBox? {
         store.managedBoxes.first(where: { $0.id == boxID })
@@ -185,11 +189,60 @@ struct BoxDetailView: View {
                             Label("Version de la boîte", systemImage: "cpu")
                                 .foregroundStyle(CoucouTheme.inkPrimary)
                             Spacer()
-                            Text(box.firmwareVersion.map { "v\($0)" } ?? "Inconnue")
-                                .font(.subheadline.monospaced())
-                                .foregroundStyle(CoucouTheme.inkSecondary)
+                            if let fw = box.firmwareVersion,
+                               let latest = latestBoxVersion,
+                               CoucouAppStore.isVersion(latest, newerThan: fw) {
+                                Text("v\(fw) → v\(latest)")
+                                    .font(.caption.bold().monospaced())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(CoucouTheme.talkRedFill, in: Capsule())
+                            } else {
+                                Text(box.firmwareVersion.map { "v\($0)" } ?? "Inconnue")
+                                    .font(.subheadline.monospaced())
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                            }
                         }
                         .listRowBackground(CoucouTheme.surface)
+
+                        if box.simPort == nil {
+                            Button {
+                                Task { await runManualOtaUpdate(boxName: box.name) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if isUpdatingOta {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                    }
+                                    let hasNewer = box.firmwareVersion.flatMap { fw in
+                                        latestBoxVersion.map { CoucouAppStore.isVersion($0, newerThan: fw) }
+                                    } ?? false
+                                    Text(
+                                        isUpdatingOta
+                                            ? "Téléchargement et vérification…"
+                                            : (hasNewer && latestBoxVersion != nil
+                                               ? "Installer la mise à jour v\(latestBoxVersion!)"
+                                               : "Rechercher et installer une mise à jour")
+                                    )
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(isUpdatingOta ? CoucouTheme.inkSecondary : CoucouTheme.talkRedGlyph)
+                                }
+                            }
+                            .disabled(isUpdatingOta)
+                            .listRowBackground(CoucouTheme.surface)
+
+                            if let otaStatusMessage {
+                                Text(otaStatusMessage)
+                                    .font(.footnote)
+                                    .foregroundStyle(otaStatusIsError ? CoucouTheme.talkRedGlyph : CoucouTheme.statusOnline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .listRowBackground(CoucouTheme.surface)
+                            }
+                        }
 
                         HStack {
                             Label("Version de l’app", systemImage: "iphone")
@@ -278,6 +331,7 @@ struct BoxDetailView: View {
                         await store.syncSimulatedBoxes()
                     } else {
                         await store.refreshRealBoxState(boxID: boxID)
+                        latestBoxVersion = await store.fetchLatestAvailableBoxVersion()
                     }
                 }
                 .sheet(isPresented: $showInviteSheet) {
@@ -295,6 +349,37 @@ struct BoxDetailView: View {
         }
         .navigationTitle(box?.name ?? "Boîte")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func runManualOtaUpdate(boxName: String) async {
+        isUpdatingOta = true
+        otaStatusIsError = false
+        otaStatusMessage = "Connexion à \(boxName) pour vérifier la dernière version…"
+        defer { isUpdatingOta = false }
+
+        do {
+            let res = try await store.triggerBoxOtaUpdate(boxID: boxID)
+            otaStatusMessage = res.message
+            otaStatusIsError = (res.status == .failed)
+            if res.status == .updating {
+                // Wait briefly for systemd to boot into the newly staged A/B slot, then refresh version!
+                try? await Task.sleep(for: .seconds(8))
+                await store.refreshRealBoxState(boxID: boxID)
+                latestBoxVersion = await store.fetchLatestAvailableBoxVersion()
+                if let fw = store.managedBoxes.first(where: { $0.id == boxID })?.firmwareVersion {
+                    otaStatusMessage = "\(boxName) a redémarré sur la version v\(fw) ✓"
+                    otaStatusIsError = false
+                }
+            }
+        } catch {
+            let msg = error.coucouFriendlyMessage
+            if msg.lowercased().contains("decode") || msg.lowercased().contains("protocol") {
+                otaStatusMessage = "Cette boîte tourne sur une ancienne version qui ne supporte pas encore la mise à jour forcée. Laissez-la branchée 5 min : elle se mettra à jour automatiquement."
+            } else {
+                otaStatusMessage = msg
+            }
+            otaStatusIsError = true
+        }
     }
 }
 

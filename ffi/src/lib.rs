@@ -12,7 +12,7 @@ use coucou_core::{
         BleSession, SasColor, WifiNetworkInfo,
     },
     crypto::{AckStatus, DeviceIdentity, DeviceKind},
-    protocol::{AdminCommand, AdminResult, BoxSettings, ContactColor, InvitePayload, PeerRole},
+    protocol::{AdminCommand, AdminResult, BoxSettings, ContactColor, InvitePayload, OtaUpdateStatus, PeerRole},
     storage::{CoucouStore, MessageDirection, MessageState, PeerStatus},
     transport::{CoucouNode, TransportMode},
 };
@@ -2067,6 +2067,58 @@ impl CoucouCompanionClient {
             }),
         }
     }
+
+    /// Instructs a managed Coucou box to immediately check GitHub Releases for a signed OTA update,
+    /// stage it into the inactive A/B slot, and restart cleanly if a newer version is available.
+    pub fn admin_trigger_ota_update(
+        &self,
+        box_iroh_addr_json: String,
+    ) -> Result<FfiOtaUpdateResult, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let res = self
+            .rt
+            .block_on(self.node.send_admin_command(&addr, AdminCommand::TriggerOtaUpdate))?;
+        match res {
+            AdminResult::OtaUpdateResult {
+                status,
+                current_version,
+                new_version,
+                message,
+            } => Ok(FfiOtaUpdateResult {
+                status: match status {
+                    OtaUpdateStatus::UpToDate => FfiOtaUpdateStatus::UpToDate,
+                    OtaUpdateStatus::Updating => FfiOtaUpdateStatus::Updating,
+                    OtaUpdateStatus::Failed => FfiOtaUpdateStatus::Failed,
+                },
+                current_version,
+                new_version,
+                message,
+            }),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOtaUpdateStatus {
+    UpToDate,
+    Updating,
+    Failed,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOtaUpdateResult {
+    pub status: FfiOtaUpdateStatus,
+    pub current_version: String,
+    pub new_version: Option<String>,
+    pub message: String,
 }
 
 // ---------------------------------------------------------------------------

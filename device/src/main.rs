@@ -146,7 +146,7 @@ fn main() -> ExitCode {
          \x20 coucou-device --bench-mode --data-dir /tmp/coucou-bench\n\
          \x20 coucou-device --ota-guard /data/app\n\
          \x20 coucou-device --print-id --data-dir /data\n\
-         \x20 coucou-device --hw-test leds|nfc|buttons|wifi\n\
+         \x20 coucou-device --hw-test leds|nfc|buttons|wifi|mic\n\
          \x20 coucou-device --data-dir /data",
         env!("CARGO_PKG_VERSION")
     );
@@ -306,8 +306,34 @@ fn run_hw_test(target: &str) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "mic" => {
+            use coucou_device::drivers::audio_alsa::{LinuxAlsaAudio, detect_usb_capture_device};
+            use coucou_device::hal::AudioHal;
+            match detect_usb_capture_device() {
+                Some(dev) => println!("USB microphone detected: {dev}"),
+                None => {
+                    eprintln!("No USB microphone detected (`arecord -l` returned no capture device).");
+                    return ExitCode::FAILURE;
+                }
+            }
+            let mut audio = LinuxAlsaAudio::auto_capture("plughw:CARD=MAX98357A,DEV=0");
+            println!("Recording 3 seconds from USB mic (speak now!)...");
+            audio.set_amp_shutdown(true);
+            audio.start_recording();
+            thread::sleep(Duration::from_secs(3));
+            let mut pcm = audio.stop_recording();
+            audio.set_amp_shutdown(false);
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            println!("Captured {} samples (~{:.1} s), peak amplitude = {peak}/32767", pcm.len(), pcm.len() as f32 / 24_000.0);
+            coucou_core::audio::normalize_pcm_i16(&mut pcm);
+            println!("Playing back through MAX98357A speaker...");
+            audio.play_voice_pcm(&pcm, 75);
+            thread::sleep(Duration::from_millis(3_300));
+            audio.stop_playback();
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("Unknown --hw-test target '{target}'. Use: leds | nfc | buttons | wifi");
+            eprintln!("Unknown --hw-test target '{target}'. Use: leds | nfc | buttons | wifi | mic");
             ExitCode::FAILURE
         }
     }

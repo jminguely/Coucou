@@ -171,6 +171,74 @@ pub fn spawn_ota_poller(app_dir: std::path::PathBuf, restart_pending: Arc<Atomic
 }
 
 #[cfg(target_os = "linux")]
+pub async fn trigger_ota_check_now(app_dir: &Path) -> coucou_core::protocol::AdminResult {
+    use coucou_core::protocol::{AdminResult, OtaUpdateStatus};
+    use std::time::Duration;
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let Some(pinned_pk) = pinned_maintainer_pk() else {
+        return AdminResult::OtaUpdateResult {
+            status: OtaUpdateStatus::Failed,
+            current_version,
+            new_version: None,
+            message: "Clé publique OTA non configurée sur cette boîte.".into(),
+        };
+    };
+
+    let manifest_url = std::env::var("COUCOU_OTA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OTA_MANIFEST_URL.to_string());
+
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .user_agent(format!("coucou-device/{current_version}"))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return AdminResult::OtaUpdateResult {
+                status: OtaUpdateStatus::Failed,
+                current_version,
+                new_version: None,
+                message: format!("Client HTTPS indisponible : {e}"),
+            };
+        }
+    };
+
+    match check_and_stage_once(&client, &manifest_url, app_dir, &pinned_pk).await {
+        Ok(Some((new_ver, slot))) => {
+            println!(
+                "coucou-ota: admin-forced update v{new_ver} verified & staged in {} — restarting now!",
+                slot.dir_name()
+            );
+            AdminResult::OtaUpdateResult {
+                status: OtaUpdateStatus::Updating,
+                current_version,
+                new_version: Some(new_ver.clone()),
+                message: format!("Mise à jour v{new_ver} installée ! La boîte redémarre…"),
+            }
+        }
+        Ok(None) => AdminResult::OtaUpdateResult {
+            status: OtaUpdateStatus::UpToDate,
+            current_version: current_version.clone(),
+            new_version: None,
+            message: format!("La boîte est déjà à jour (v{current_version})."),
+        },
+        Err(e) => {
+            eprintln!("coucou-ota: admin-forced check failed ({e})");
+            AdminResult::OtaUpdateResult {
+                status: OtaUpdateStatus::Failed,
+                current_version,
+                new_version: None,
+                message: format!("Impossible de vérifier la mise à jour : {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn check_and_stage_once(
     client: &reqwest::Client,
     manifest_url: &str,

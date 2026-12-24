@@ -200,6 +200,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         );
         run_linux_hardware_loop(
             data_dir,
+            app_dir,
             &serial,
             identity,
             ble_name,
@@ -229,6 +230,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_linux_hardware_loop(
     data_dir: &Path,
+    app_dir: &Path,
     serial: &str,
     identity: coucou_core::crypto::DeviceIdentity,
     ble_name: String,
@@ -248,7 +250,7 @@ async fn run_linux_hardware_loop(
 
     let (ctrl_store, _) = CoucouStore::open(data_dir, serial, Some(identity.clone()))?;
     let leds = LinuxWs2812Spi::open()?;
-    let audio = LinuxAlsaAudio::new("plughw:CARD=MAX98357A,DEV=0", "plughw:1,0");
+    let audio = LinuxAlsaAudio::auto_capture("plughw:CARD=MAX98357A,DEV=0");
     let node_for_ble = Arc::clone(&node);
     let addr_provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
         serde_json::to_string(&node_for_ble.addr()).unwrap_or_default()
@@ -296,6 +298,7 @@ async fn run_linux_hardware_loop(
     let mut idle_since: Option<Instant> = None;
     let mut tick_count: u64 = 0;
     let mut factory_reset_requested = false;
+    let ota_restart_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     println!(
         "coucou-device: hardware loop active (state={:?}, peers={}, nfc_cards={}, unread={})",
@@ -364,6 +367,10 @@ async fn run_linux_hardware_loop(
             tokio::time::sleep(Duration::from_millis(400)).await;
             break;
         }
+        if ota_restart_now.load(std::sync::atomic::Ordering::Acquire) {
+            println!("coucou-ota: admin-triggered update ready — exiting cleanly so systemd boots new A/B slot!");
+            break;
+        }
 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -409,6 +416,27 @@ async fn run_linux_hardware_loop(
                         if let Ok(raw) = serde_json::to_vec_pretty(&peer_addrs) {
                             let _ = coucou_core::storage::write_file_atomic(&peer_addrs_path, &raw);
                         }
+                    }
+                    AdminHookEvent::TriggerOtaUpdate { reply_tx } => {
+                        println!("  [ADMIN] Forced OTA update check requested by parent app");
+                        let app_dir_buf = app_dir.to_path_buf();
+                        let restart_flag = Arc::clone(&ota_restart_now);
+                        tokio::spawn(async move {
+                            let res = crate::ota_updater::trigger_ota_check_now(&app_dir_buf).await;
+                            let should_restart = matches!(
+                                &res,
+                                coucou_core::protocol::AdminResult::OtaUpdateResult {
+                                    status: coucou_core::protocol::OtaUpdateStatus::Updating,
+                                    ..
+                                }
+                            );
+                            let _ = reply_tx.send(res);
+                            if should_restart {
+                                // Let the iroh reply flush cleanly to the iPhone before restarting systemd unit.
+                                tokio::time::sleep(Duration::from_millis(1500)).await;
+                                restart_flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        });
                     }
                 }
             }

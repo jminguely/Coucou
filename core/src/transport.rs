@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Real-time hardware hook emitted when an authenticated `Admin` triggers a physical box action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AdminHookEvent {
     StartNfcPairing {
         peer_node_id: [u8; 32],
@@ -36,6 +36,9 @@ pub enum AdminHookEvent {
     PeerAddrLearned {
         peer_node_id: [u8; 32],
         addr_json: String,
+    },
+    TriggerOtaUpdate {
+        reply_tx: tokio::sync::oneshot::Sender<AdminResult>,
     },
 }
 
@@ -624,7 +627,22 @@ async fn handle_admin_command(
     cmd: AdminCommand,
     now: i64,
 ) -> WireFrame {
-    // Handle async Box <-> Box pairing before acquiring the synchronous MutexGuard.
+    // Handle async commands before acquiring the synchronous MutexGuard.
+    if let AdminCommand::TriggerOtaUpdate = cmd {
+        if let Some(tx) = admin_tx {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx.send(AdminHookEvent::TriggerOtaUpdate { reply_tx }).is_ok() {
+                let res = reply_rx.await.unwrap_or_else(|_| {
+                    AdminResult::Error("La boîte n’a pas répondu à la demande de mise à jour.".into())
+                });
+                return WireFrame::AdminResult(res);
+            }
+        }
+        return WireFrame::AdminResult(AdminResult::Error(
+            "Mises à jour OTA non disponibles sur cet appareil.".into(),
+        ));
+    }
+
     if let AdminCommand::AcceptInvite {
         inviter_iroh_addr_json,
         invite_uri,
@@ -759,7 +777,9 @@ async fn handle_admin_command(
             })();
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
         }
-        AdminCommand::AcceptInvite { .. } => unreachable!("handled before lock"),
+        AdminCommand::AcceptInvite { .. } | AdminCommand::TriggerOtaUpdate => {
+            unreachable!("handled before lock")
+        }
     }
 }
 

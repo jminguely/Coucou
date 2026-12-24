@@ -37,6 +37,11 @@ struct BoxSetupWizardView: View {
     // Step 4 & 5
     @State private var boxName = "Boîte de Léo"
     @State private var sentTestVoice = false
+    @State private var detectedBoxFirmware: String?
+    @State private var latestFirmwareAvailable: String?
+    @State private var isUpdatingOnboardingBox = false
+    @State private var onboardingOtaMessage: String?
+    @State private var onboardingOtaError = false
 
     @State private var isConnecting = false
     @State private var statusText: String?
@@ -438,6 +443,7 @@ struct BoxSetupWizardView: View {
                 Text("La boîte est reconnectée et le Bluetooth a été coupé automatiquement. Tous vos contacts et messages sont intacts.")
                     .foregroundStyle(CoucouTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                onboardingOtaCard
                 primaryButton("Terminer") {
                     dismiss()
                 }
@@ -448,6 +454,8 @@ struct BoxSetupWizardView: View {
                 Text("Appuyez sur le bouton rouge pour envoyer un petit bonjour à \(boxName). Vous l’entendrez carillonner tout de suite sur la boîte.")
                     .foregroundStyle(CoucouTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                onboardingOtaCard
 
                 Button {
                     Task { await sendFirstTestVoice() }
@@ -477,6 +485,110 @@ struct BoxSetupWizardView: View {
                     dismiss()
                 }
             }
+        }
+        .task {
+            await checkBoxFirmwareInOnboarding()
+        }
+    }
+
+    @ViewBuilder
+    private var onboardingOtaCard: some View {
+        let targetBoxID = enrolledRealBoxID ?? store.managedBoxes.first(where: { $0.myPeerNodeIdHex == challenge?.boxNodeIdHex })?.id
+        if let boxID = targetBoxID,
+           let current = detectedBoxFirmware,
+           let latest = latestFirmwareAvailable,
+           CoucouAppStore.isVersion(latest, newerThan: current) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(CoucouTheme.talkRedGlyph)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mise à jour disponible (v\(current) → v\(latest))")
+                            .font(.subheadline.weight(.semibold))
+                            .fontDesign(.rounded)
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                        Text("Votre boîte n’était pas encore sur la dernière version. Lancez la mise à jour maintenant (~15 s).")
+                            .font(.footnote)
+                            .foregroundStyle(CoucouTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let onboardingOtaMessage {
+                    Text(onboardingOtaMessage)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(onboardingOtaError ? CoucouTheme.talkRedGlyph : CoucouTheme.statusOnline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Button {
+                    Task { await runOnboardingOtaUpdate(boxID: boxID) }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isUpdatingOnboardingBox {
+                            ProgressView().tint(.white)
+                        }
+                        Text(isUpdatingOnboardingBox ? "Mise à jour de la boîte…" : "Mettre à jour la boîte maintenant")
+                            .font(.subheadline.weight(.semibold))
+                            .fontDesign(.rounded)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(CoucouTheme.bleBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isUpdatingOnboardingBox)
+            }
+            .padding(16)
+            .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(CoucouTheme.hairline, lineWidth: 1)
+            )
+        } else if let onboardingOtaMessage {
+            Text(onboardingOtaMessage)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(onboardingOtaError ? CoucouTheme.talkRedGlyph : CoucouTheme.statusOnline)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func checkBoxFirmwareInOnboarding() async {
+        let targetBoxID = enrolledRealBoxID ?? store.managedBoxes.first(where: { $0.myPeerNodeIdHex == challenge?.boxNodeIdHex })?.id
+        guard let boxID = targetBoxID else { return }
+        await store.refreshRealBoxState(boxID: boxID)
+        detectedBoxFirmware = store.managedBoxes.first(where: { $0.id == boxID })?.firmwareVersion
+        latestFirmwareAvailable = await store.fetchLatestAvailableBoxVersion()
+    }
+
+    private func runOnboardingOtaUpdate(boxID: UUID) async {
+        isUpdatingOnboardingBox = true
+        onboardingOtaError = false
+        onboardingOtaMessage = "Téléchargement et vérification de la signature Ed25519…"
+        defer { isUpdatingOnboardingBox = false }
+
+        do {
+            let res = try await store.triggerBoxOtaUpdate(boxID: boxID)
+            onboardingOtaMessage = res.message
+            onboardingOtaError = (res.status == .failed)
+            if res.status == .updating {
+                try? await Task.sleep(for: .seconds(8))
+                await store.refreshRealBoxState(boxID: boxID)
+                detectedBoxFirmware = store.managedBoxes.first(where: { $0.id == boxID })?.firmwareVersion
+                if let fw = detectedBoxFirmware {
+                    onboardingOtaMessage = "Boîte mise à jour sur la version v\(fw) ✓"
+                    onboardingOtaError = false
+                }
+            }
+        } catch {
+            let msg = error.coucouFriendlyMessage
+            if msg.lowercased().contains("decode") || msg.lowercased().contains("protocol") {
+                onboardingOtaMessage = "Cette boîte tourne sur une ancienne version : laissez-la branchée 5 min et elle se mettra à jour automatiquement."
+            } else {
+                onboardingOtaMessage = msg
+            }
+            onboardingOtaError = true
         }
     }
 

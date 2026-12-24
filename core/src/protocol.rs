@@ -235,6 +235,16 @@ pub enum AdminCommand {
         invite_uri: String,
         color: ContactColor,
     },
+    /// Triggers an immediate Ed25519-verified OTA check & update on the box (skipping the 6 h/5 min waits).
+    TriggerOtaUpdate,
+}
+
+/// Outcome of an admin-triggered OTA check on the Coucou box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OtaUpdateStatus {
+    UpToDate,
+    Updating,
+    Failed,
 }
 
 fn default_device_kind_phone() -> DeviceKind {
@@ -277,6 +287,12 @@ pub enum AdminResult {
         display_name: String,
         role: PeerRole,
         device_kind: DeviceKind,
+    },
+    OtaUpdateResult {
+        status: OtaUpdateStatus,
+        current_version: String,
+        new_version: Option<String>,
+        message: String,
     },
     Error(String),
 }

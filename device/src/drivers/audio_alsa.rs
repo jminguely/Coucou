@@ -29,25 +29,107 @@ pub fn scale_pcm_volume(pcm: &[i16], volume_pct: u8) -> Vec<i16> {
         .collect()
 }
 
+/// Maximum raw capture buffer (60 s @ 24 kHz mono S16_LE = 2.88 MB).
+pub const MAX_CAPTURE_BYTES: usize = 60 * 24_000 * 2;
+
+/// Parses `arecord -l` output and returns the best ALSA capture device string
+/// (e.g. `plughw:CARD=Device,DEV=0`), skipping non-mic devices like `Loopback` or HDMI.
+pub fn parse_arecord_capture_device(output: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("card ") {
+            continue;
+        }
+        // Format: `card 2: Device [USB PnP Sound Device], device 0: USB Audio [USB Audio]`
+        let Some((_, rest)) = trimmed.split_once(": ") else {
+            continue;
+        };
+        let Some((card_part, dev_part)) = rest.split_once(", device ") else {
+            continue;
+        };
+        let card_id = card_part
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let dev_num = dev_part
+            .split(':')
+            .next()
+            .unwrap_or("0")
+            .trim();
+        if card_id.is_empty() || !dev_num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("loopback") || lower.contains("hdmi") {
+            continue;
+        }
+        let device = format!("plughw:CARD={card_id},DEV={dev_num}");
+        if lower.contains("usb") || lower.contains("mic") || lower.contains("audio") {
+            return Some(device);
+        }
+        if fallback.is_none() {
+            fallback = Some(device);
+        }
+    }
+    fallback
+}
+
+/// Probes `arecord -l` on Linux to dynamically locate the plugged-in USB microphone
+/// (e.g. Sertronics Mini M305), independent of ALSA card numbering.
+#[cfg(target_os = "linux")]
+pub fn detect_usb_capture_device() -> Option<String> {
+    let out = Command::new("arecord").arg("-l").output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_arecord_capture_device(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+struct ActiveRecording {
+    child: Child,
+    reader: std::thread::JoinHandle<Vec<u8>>,
+    device_name: String,
+}
+
 #[cfg(target_os = "linux")]
 pub struct LinuxAlsaAudio {
     playback_device: String,
-    capture_device: String,
+    capture_device: Option<String>,
     amp_sd_pin: Option<rppal::gpio::OutputPin>,
-    active_record: Option<Child>,
+    active_record: Option<ActiveRecording>,
     active_playback: Option<Child>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxAlsaAudio {
     pub fn new(playback_device: impl Into<String>, capture_device: impl Into<String>) -> Self {
+        let cap = capture_device.into();
+        let capture_device = if cap.trim().is_empty() {
+            detect_usb_capture_device()
+        } else {
+            Some(cap)
+        };
+        Self::with_capture(playback_device, capture_device)
+    }
+
+    pub fn auto_capture(playback_device: impl Into<String>) -> Self {
+        let detected = detect_usb_capture_device();
+        match &detected {
+            Some(dev) => println!("coucou-audio: USB microphone detected on ALSA '{dev}'"),
+            None => println!("coucou-audio: no USB microphone detected at boot (will auto-probe on press)"),
+        }
+        Self::with_capture(playback_device, detected)
+    }
+
+    fn with_capture(playback_device: impl Into<String>, capture_device: Option<String>) -> Self {
         let amp_sd_pin = rppal::gpio::Gpio::new()
             .ok()
             .and_then(|g| g.get(super::gpio_buttons::GPIO_AMP_SHUTDOWN).ok())
             .map(|p| p.into_output_low());
         Self {
             playback_device: playback_device.into(),
-            capture_device: capture_device.into(),
+            capture_device,
             amp_sd_pin,
             active_record: None,
             active_playback: None,
@@ -103,11 +185,23 @@ impl AudioHal for LinuxAlsaAudio {
     }
 
     fn start_recording(&mut self) {
-        let child = Command::new("arecord")
+        // Re-probe USB mic dynamically if not found at boot (supports hotplugging M305!)
+        if self.capture_device.is_none() {
+            self.capture_device = detect_usb_capture_device();
+            if let Some(dev) = &self.capture_device {
+                println!("  [MIC] Hotplugged USB microphone detected: {dev}");
+            }
+        }
+        let Some(dev) = self.capture_device.clone() else {
+            self.active_record = None;
+            return;
+        };
+
+        if let Ok(mut child) = Command::new("arecord")
             .args([
                 "-q",
                 "-D",
-                &self.capture_device,
+                &dev,
                 "-f",
                 "S16_LE",
                 "-r",
@@ -120,26 +214,62 @@ impl AudioHal for LinuxAlsaAudio {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok();
-        self.active_record = child;
+            && let Some(mut stdout) = child.stdout.take()
+        {
+            // Continuously drain stdout on a background thread so the 64 KiB Linux pipe
+            // NEVER fills up and blocks `arecord` on recordings longer than ~1.3 s!
+            let reader = std::thread::spawn(move || {
+                let mut raw = Vec::with_capacity(48_000 * 4);
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stdout.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let remaining = MAX_CAPTURE_BYTES.saturating_sub(raw.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+                raw
+            });
+            self.active_record = Some(ActiveRecording {
+                child,
+                reader,
+                device_name: dev,
+            });
+        } else {
+            // Mic might have been unplugged — clear cached name so next press re-probes.
+            self.capture_device = None;
+            self.active_record = None;
+        }
     }
 
     fn stop_recording(&mut self) -> Vec<i16> {
-        let Some(mut child) = self.active_record.take() else {
+        let Some(mut rec) = self.active_record.take() else {
+            println!("  [MIC] No USB microphone connected — using fallback chime");
             return synthesize_fallback_voice_pcm();
         };
-        let _ = child.kill();
-        let mut raw = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut raw);
-        }
-        let _ = child.wait();
+        let _ = rec.child.kill();
+        let _ = rec.child.wait();
+        let raw = rec.reader.join().unwrap_or_default();
         let (chunks, _) = raw.as_chunks::<2>();
         let pcm: Vec<i16> = chunks.iter().map(|p| i16::from_le_bytes(*p)).collect();
         if pcm.len() < 1200 {
-            // Desk prototype fallback when the USB microphone isn't plugged in yet.
+            println!(
+                "  [MIC] Capture from '{}' returned only {} samples — re-probing next time",
+                rec.device_name,
+                pcm.len()
+            );
+            self.capture_device = None;
             synthesize_fallback_voice_pcm()
         } else {
+            let secs = pcm.len() as f32 / SAMPLE_RATE_HZ as f32;
+            println!(
+                "  [MIC] Captured {} samples ({secs:.1} s) from '{}'",
+                pcm.len(),
+                rec.device_name
+            );
             pcm
         }
     }
@@ -237,5 +367,20 @@ mod tests {
         let half = scale_pcm_volume(&pcm, 50);
         assert!(half[0] > 0 && half[0] < 1_000);
         assert_eq!(scale_pcm_volume(&pcm, 0), vec![0, 0]);
+    }
+
+    #[test]
+    fn arecord_parser_finds_usb_microphone_independent_of_card_index() {
+        let sample = "\
+**** List of CAPTURE Hardware Devices ****
+card 2: Device [USB PnP Sound Device], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+  Subdevice #0: subdevice #0
+";
+        assert_eq!(
+            parse_arecord_capture_device(sample),
+            Some("plughw:CARD=Device,DEV=0".into())
+        );
+        assert_eq!(parse_arecord_capture_device("**** List of CAPTURE Hardware Devices ****\n"), None);
     }
 }
