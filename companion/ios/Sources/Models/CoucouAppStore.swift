@@ -104,6 +104,7 @@ public final class CoucouAppStore {
 
     /// Live Rust `CoucouCompanionClient` (`iroh` 1.7 + SQLite WAL + E2EE).
     private var rustClient: CoucouCompanionClient?
+    private var clientInitTask: Task<CoucouCompanionClient, Error>?
     private var isSyncing = false
     private var locallyPlayedIds: Set<UUID> = []
     private let defaults = UserDefaults.standard
@@ -265,7 +266,9 @@ public final class CoucouAppStore {
     }
 
     /// Restores a previously onboarded real iPhone Rust client from Application Support.
-    /// Restores cached peers immediately so invited phones never flash or drop back to onboarding.
+    /// Restores cached peers immediately so invited phones never flash or drop back to onboarding,
+    /// and coalesces client creation through `ensureRustClient` so cold `BGAppRefreshTask` wakes
+    /// never race with startup initialization.
     private func restorePersistedProfileIfAny() {
         guard let savedName = defaults.string(forKey: userNameKey), !savedName.isEmpty else { return }
         userFirstName = savedName
@@ -273,26 +276,15 @@ public final class CoucouAppStore {
         if defaults.bool(forKey: onboardedKey) {
             hasCompletedOnboarding = true
         }
-        let dir = dataDirectoryPath
-        Task.detached { [savedName, dir] in
-            var initialized: CoucouCompanionClient?
-            for attempt in 0..<3 {
-                if let client = try? CoucouCompanionClient(dataDir: dir, displayName: savedName, localOnly: false) {
-                    initialized = client
-                    break
-                }
-                if attempt < 2 {
-                    try? await Task.sleep(for: .milliseconds(900))
-                }
-            }
-            guard let client = initialized else { return }
-            let peers = (try? client.listPeers()) ?? []
-            await MainActor.run {
-                self.rustClient = client
-                if !peers.isEmpty {
-                    self.hasCompletedOnboarding = true
-                    self.defaults.set(true, forKey: self.onboardedKey)
-                    self.rebuildConversationsFromRust(client: client, peers: peers, notifyNew: false)
+        Task { [savedName] in
+            guard let client = try? await ensureRustClient(displayName: savedName) else { return }
+            let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+            if !peers.isEmpty {
+                hasCompletedOnboarding = true
+                defaults.set(true, forKey: onboardedKey)
+                // Only seed already-local messages silently if no sync has pulled yet.
+                if !isSyncing {
+                    _ = rebuildConversationsFromRust(client: client, peers: peers, notifyNew: false)
                 }
             }
         }
@@ -719,6 +711,8 @@ public final class CoucouAppStore {
 
     /// Completely wipes local iPhone app data (SQLite, keys, sent audio, defaults) for a clean zero-terminal test run.
     public func resetAllLocalData() {
+        clientInitTask?.cancel()
+        clientInitTask = nil
         rustClient = nil
         conversations = []
         managedBoxes = []
@@ -742,13 +736,41 @@ public final class CoucouAppStore {
         if let existing = rustClient {
             return existing
         }
+        if let inFlight = clientInitTask {
+            let client = try await inFlight.value
+            rustClient = client
+            return client
+        }
         let dir = dataDirectoryPath
-        let client = try await Task.detached {
-            try CoucouCompanionClient(dataDir: dir, displayName: displayName, localOnly: false)
-        }.value
-        rustClient = client
-        defaults.set(displayName, forKey: userNameKey)
-        return client
+        let task = Task.detached(priority: .userInitiated) { () throws -> CoucouCompanionClient in
+            var lastError: Error?
+            for attempt in 0..<3 {
+                do {
+                    return try CoucouCompanionClient(dataDir: dir, displayName: displayName, localOnly: false)
+                } catch {
+                    lastError = error
+                    if attempt < 2 {
+                        try? await Task.sleep(for: .milliseconds(700))
+                    }
+                }
+            }
+            throw lastError ?? NSError(
+                domain: "Coucou",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Impossible d’initialiser le client Coucou."]
+            )
+        }
+        clientInitTask = task
+        do {
+            let client = try await task.value
+            rustClient = client
+            clientInitTask = nil
+            defaults.set(displayName, forKey: userNameKey)
+            return client
+        } catch {
+            clientInitTask = nil
+            throw error
+        }
     }
 
     /// Parses `coucou://invite/v1?p=...&addr=<url_safe_b64>` and completes a REAL `iroh` QUIC
@@ -809,11 +831,13 @@ public final class CoucouAppStore {
         CoucouNotificationManager.shared.scheduleBackgroundRefresh()
     }
 
+    @discardableResult
     private func rebuildConversationsFromRust(
         client: CoucouCompanionClient,
         peers: [FfiPeerSummary],
-        notifyNew: Bool = true
-    ) {
+        notifyNew: Bool = true,
+        deferNotificationDelivery: Bool = false
+    ) -> [(senderName: String, durationSeconds: Int, msgId: UUID)] {
         let addrMap = loadPeerAddrMap()
         let deleted = loadDeletedPeerIds()
         let customNames = loadCustomBoxNames()
@@ -920,15 +944,18 @@ public final class CoucouAppStore {
         saveNotifiedMsgIds(notifiedIds)
 
         let unreadTotal = totalUnreadCount
-        CoucouNotificationManager.shared.updateBadge(unreadTotal: unreadTotal)
-        for alert in newlyArrivedForAlert {
-            CoucouNotificationManager.shared.notifyNewVoice(
-                from: alert.senderName,
-                durationSeconds: alert.durationSeconds,
-                msgId: alert.msgId,
-                unreadTotal: unreadTotal
-            )
+        if !deferNotificationDelivery {
+            CoucouNotificationManager.shared.updateBadge(unreadTotal: unreadTotal)
+            for alert in newlyArrivedForAlert {
+                CoucouNotificationManager.shared.notifyNewVoice(
+                    from: alert.senderName,
+                    durationSeconds: alert.durationSeconds,
+                    msgId: alert.msgId,
+                    unreadTotal: unreadTotal
+                )
+            }
         }
+        return newlyArrivedForAlert
     }
 
     /// Removes a box (and its paired conversation) locally on the iPhone — ideal after testing or unpairing.
@@ -1178,13 +1205,60 @@ public final class CoucouAppStore {
         }
     }
 
-    /// Called by iOS `BGAppRefreshTask`: wakes the Rust `iroh` client if needed, pulls new E2EE
-    /// voices from all paired boxes, and posts local iOS notifications.
+    /// Called by iOS `BGAppRefreshTask`: wakes the coalesced Rust `iroh` client, pulls new E2EE
+    /// voices from all paired boxes within a strict 22 s safety budget (avoiding iOS's 30 s watchdog
+    /// penalty), awaits `UNUserNotificationCenter` XPC delivery, and records local timing telemetry.
     public func performBackgroundSync() async {
-        if rustClient == nil, let savedName = defaults.string(forKey: userNameKey), !savedName.isEmpty {
-            _ = try? await ensureRustClient(displayName: savedName)
+        let startedAt = Date()
+        guard let savedName = defaults.string(forKey: userNameKey), !savedName.isEmpty else {
+            CoucouNotificationManager.shared.recordBackgroundRefresh(summary: "Ignoré (non configuré)")
+            return
         }
-        await syncAll()
+
+        enum BgOutcome {
+            case finished(newCount: Int, error: String?)
+            case timedOut
+        }
+
+        let outcome: BgOutcome = await withTaskGroup(of: BgOutcome.self) { group in
+            group.addTask { @MainActor in
+                do {
+                    _ = try await self.ensureRustClient(displayName: savedName)
+                } catch {
+                    return .finished(newCount: 0, error: "Client indisponible")
+                }
+                let newCount = await self.syncAll(awaitNotifications: true)
+                return .finished(newCount: newCount, error: self.lastSyncError)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(22))
+                return .timedOut
+            }
+            let first = await group.next() ?? .timedOut
+            group.cancelAll()
+            return first
+        }
+
+        let elapsed = String(format: "%.1f s", Date().timeIntervalSince(startedAt))
+        switch outcome {
+        case .timedOut:
+            CoucouNotificationManager.shared.recordBackgroundRefresh(summary: "Timeout (\(elapsed))")
+        case .finished(let newCount, let err):
+            if newCount > 0 {
+                let plural = newCount > 1 ? "nouveaux" : "nouveau"
+                CoucouNotificationManager.shared.recordBackgroundRefresh(
+                    summary: "OK • \(newCount) \(plural) (\(elapsed))"
+                )
+            } else if let err, !err.isEmpty {
+                CoucouNotificationManager.shared.recordBackgroundRefresh(
+                    summary: "Hors ligne (\(elapsed))"
+                )
+            } else {
+                CoucouNotificationManager.shared.recordBackgroundRefresh(
+                    summary: "OK • à jour (\(elapsed))"
+                )
+            }
+        }
     }
 
     public func pairNfcCard(
@@ -1224,10 +1298,14 @@ public final class CoucouAppStore {
 
     /// Synchronizes both real `iroh` peers (flushing queued outgoing voice + pulling incoming voice from Pi 3B)
     /// and Simulator boxes when running on macOS Simulator.
-    public func syncAll() async {
-        guard !isSyncing else { return }
+    /// Returns the number of newly arrived incoming voice messages detected during this sync.
+    @discardableResult
+    public func syncAll(awaitNotifications: Bool = false) async -> Int {
+        guard !isSyncing else { return 0 }
         isSyncing = true
         defer { isSyncing = false }
+
+        var newAlerts: [(senderName: String, durationSeconds: Int, msgId: UUID)] = []
 
         // 1. Real Rust `iroh` flush + pull for every paired box
         if let client = rustClient {
@@ -1249,11 +1327,29 @@ public final class CoucouAppStore {
                     }
                 }
             }
-            rebuildConversationsFromRust(client: client, peers: peers)
+            newAlerts = rebuildConversationsFromRust(
+                client: client,
+                peers: peers,
+                notifyNew: true,
+                deferNotificationDelivery: awaitNotifications
+            )
+            if awaitNotifications {
+                let unreadTotal = totalUnreadCount
+                await CoucouNotificationManager.shared.updateBadgeAsync(unreadTotal: unreadTotal)
+                for alert in newAlerts {
+                    await CoucouNotificationManager.shared.notifyNewVoiceAsync(
+                        from: alert.senderName,
+                        durationSeconds: alert.durationSeconds,
+                        msgId: alert.msgId,
+                        unreadTotal: unreadTotal
+                    )
+                }
+            }
         }
 
         // 2. Simulator HTTP bridge sync
         await syncSimulatedBoxes()
+        return newAlerts.count
     }
 
     public func syncSimulatedBoxes() async {

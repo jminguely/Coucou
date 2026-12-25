@@ -24,6 +24,8 @@ struct BoxDetailView: View {
     @State private var otaStatusIsError = false
     @State private var lastQuietStart: (Int, Int) = (20, 0)
     @State private var lastQuietEnd: (Int, Int) = (7, 30)
+    @State private var notifStatus: (authorized: Bool, label: String) = (true, "Vérification…")
+    @State private var bgRefreshStatus: (enabled: Bool, label: String) = (true, "Activée")
 
     private var box: ManagedCoucouBox? {
         store.managedBoxes.first(where: { $0.id == boxID })
@@ -402,6 +404,77 @@ struct BoxDetailView: View {
                     }
 
                     Section {
+                        HStack {
+                            Label("Notifications iOS", systemImage: notifStatus.authorized ? "bell.badge.fill" : "bell.slash.fill")
+                                .foregroundStyle(notifStatus.authorized ? CoucouTheme.statusOnline : CoucouTheme.talkRedGlyph)
+                            Spacer()
+                            Text(notifStatus.label)
+                                .font(.caption)
+                                .foregroundStyle(notifStatus.authorized ? CoucouTheme.inkSecondary : CoucouTheme.talkRedGlyph)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        HStack {
+                            Label("Actualisation arrière-plan", systemImage: bgRefreshStatus.enabled ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(bgRefreshStatus.enabled ? CoucouTheme.statusOnline : CoucouTheme.talkRedGlyph)
+                            Spacer()
+                            Text(bgRefreshStatus.label)
+                                .font(.caption)
+                                .foregroundStyle(bgRefreshStatus.enabled ? CoucouTheme.inkSecondary : CoucouTheme.talkRedGlyph)
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        HStack(alignment: .top, spacing: 10) {
+                            Label("Dernier réveil iOS", systemImage: "clock.arrow.circlepath")
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                if let lastDate = CoucouNotificationManager.shared.lastBackgroundRefreshDate {
+                                    Text(lastDate, style: .relative)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(CoucouTheme.inkPrimary)
+                                    let summary = CoucouNotificationManager.shared.lastBackgroundRefreshSummary ?? "OK"
+                                    let count = CoucouNotificationManager.shared.backgroundRefreshCount
+                                    Text("\(summary) • \(count) réveil\(count > 1 ? "s" : "")")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                                        .multilineTextAlignment(.trailing)
+                                } else {
+                                    Text("En attente du 1er réveil")
+                                        .font(.caption)
+                                        .foregroundStyle(CoucouTheme.inkSecondary)
+                                    if let err = CoucouNotificationManager.shared.lastScheduleError {
+                                        Text(err)
+                                            .font(.caption2)
+                                            .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                            .multilineTextAlignment(.trailing)
+                                    }
+                                }
+                            }
+                        }
+                        .listRowBackground(CoucouTheme.surface)
+
+                        if !notifStatus.authorized || !bgRefreshStatus.enabled {
+                            #if canImport(UIKit)
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Label("Ouvrir les réglages iPhone de Coucou", systemImage: "gear")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.talkRedGlyph)
+                            }
+                            .listRowBackground(CoucouTheme.surface)
+                            #endif
+                        }
+                    } header: {
+                        Text("Notifications (sans serveur)")
+                    } footer: {
+                        Text("En mode 100 % sans serveur, iOS choisit lui-même quand réveiller Coucou en arrière-plan pour vérifier les nouveaux messages.")
+                    }
+
+                    Section {
                         Button(role: .destructive) {
                             showDeleteConfirm = true
                         } label: {
@@ -462,6 +535,8 @@ struct BoxDetailView: View {
                     }
                 }
                 .refreshable {
+                    notifStatus = await CoucouNotificationManager.shared.fetchNotificationStatus()
+                    bgRefreshStatus = CoucouNotificationManager.shared.backgroundRefreshStatus()
                     if box.simPort != nil {
                         await store.syncSimulatedBoxes()
                     } else {
@@ -469,6 +544,8 @@ struct BoxDetailView: View {
                     }
                 }
                 .task {
+                    notifStatus = await CoucouNotificationManager.shared.fetchNotificationStatus()
+                    bgRefreshStatus = CoucouNotificationManager.shared.backgroundRefreshStatus()
                     if box.simPort != nil {
                         await store.syncSimulatedBoxes()
                     } else {

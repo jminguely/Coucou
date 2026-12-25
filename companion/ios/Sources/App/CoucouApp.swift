@@ -21,8 +21,8 @@ struct CoucouApp: App {
             .tint(CoucouTheme.inkPrimary)
         }
         .backgroundTask(.appRefresh(CoucouNotificationManager.backgroundRefreshTaskID)) {
-            CoucouNotificationManager.shared.scheduleBackgroundRefresh()
             await store.performBackgroundSync()
+            CoucouNotificationManager.shared.scheduleBackgroundRefresh()
         }
     }
 }
