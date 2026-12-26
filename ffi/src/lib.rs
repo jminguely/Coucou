@@ -2038,6 +2038,80 @@ impl CoucouCompanionClient {
         Ok(())
     }
 
+    pub fn admin_revoke_peer(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_node_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let res = self.rt.block_on(
+            self.node
+                .send_admin_command(&addr, AdminCommand::RevokePeer { peer_node_id }),
+        )?;
+        match res {
+            AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_remove_nfc_card(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+    ) -> Result<(), FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_node_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let res = self.rt.block_on(
+            self.node
+                .send_admin_command(&addr, AdminCommand::RemoveNfcCard { peer_node_id }),
+        )?;
+        match res {
+            AdminResult::Ok => Ok(()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
+    pub fn admin_get_spoken_label_pcm(
+        &self,
+        box_iroh_addr_json: String,
+        peer_node_id_hex: String,
+    ) -> Result<Vec<i16>, FfiError> {
+        let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
+            FfiError::Protocol {
+                message: format!("invalid box addr: {e}"),
+            }
+        })?;
+        let peer_node_id = parse_node_id_hex(&peer_node_id_hex)?;
+        let res = self.rt.block_on(
+            self.node
+                .send_admin_command(&addr, AdminCommand::GetSpokenLabel { peer_node_id }),
+        )?;
+        match res {
+            AdminResult::SpokenLabel { audio_bytes } => Ok(audio_bytes
+                .and_then(|raw| decode_audio_pcm_v1(&raw))
+                .unwrap_or_default()),
+            AdminResult::Error(message) => Err(FfiError::Protocol { message }),
+            other => Err(FfiError::Protocol {
+                message: format!("unexpected admin response: {other:?}"),
+            }),
+        }
+    }
+
     pub fn admin_preview_led(
         &self,
         box_iroh_addr_json: String,

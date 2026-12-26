@@ -254,6 +254,15 @@ pub enum AdminCommand {
     SetTimezone {
         tz_name: String,
     },
+    /// Unlinks only the physical NFC card bound to `peer_node_id`, keeping the contact, voice label,
+    /// colors, and message history intact.
+    RemoveNfcCard {
+        peer_node_id: [u8; 32],
+    },
+    /// Fetches the stored spoken-name audio label for `peer_node_id` so the parent app can play it.
+    GetSpokenLabel {
+        peer_node_id: [u8; 32],
+    },
 }
 
 /// Outcome of an admin-triggered OTA check on the Coucou box.
@@ -314,6 +323,9 @@ pub enum AdminResult {
         current_version: String,
         new_version: Option<String>,
         message: String,
+    },
+    SpokenLabel {
+        audio_bytes: Option<Vec<u8>>,
     },
     Error(String),
 }

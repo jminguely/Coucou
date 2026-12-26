@@ -213,17 +213,16 @@ struct BoxDetailView: View {
                                                     .accessibilityLabel("Boîte Coucou")
                                             }
                                         }
-                                        Text(
-                                            contact.hasNfcCard
-                                                ? "\(contact.isBox ? "Boîte • " : "")Carte photo prête • \(contact.colorDisplayLabel)"
-                                                : "\(contact.isBox ? "Boîte • " : "")Toucher pour associer une carte photo"
-                                        )
-                                        .font(.footnote)
-                                        .foregroundStyle(contact.hasNfcCard ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
+                                        let nfcSummary = contact.hasNfcCard ? "Carte NFC prête" : "Aucune carte NFC"
+                                        let voiceWarning = contact.hasSpokenName ? "" : " • Prénom vocal à enregistrer"
+                                        Text("\(contact.isBox ? "Boîte • " : "")\(nfcSummary) • \(contact.colorDisplayLabel)\(voiceWarning)")
+                                            .font(.footnote)
+                                            .foregroundStyle(contact.hasNfcCard && contact.hasSpokenName ? CoucouTheme.inkSecondary : CoucouTheme.statusOffline)
                                     }
                                     Spacer()
-                                    Image(systemName: contact.hasNfcCard ? "checkmark.circle.fill" : "plus.circle.fill")
-                                        .foregroundStyle(contact.hasNfcCard ? CoucouTheme.statusOnline : CoucouTheme.talkRedGlyph)
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(CoucouTheme.inkTertiary)
                                 }
                                 .padding(.vertical, 4)
                             }
@@ -511,20 +510,13 @@ struct BoxDetailView: View {
                     Text("Vous pourrez la ré-appairer à tout moment avec un nouveau lien ou QR d’invitation.")
                 }
                 .sheet(item: $selectedContactForNfc) { contact in
-                    NfcCardPairingSheet(
+                    ContactEditorSheet(
                         store: store,
                         boxID: boxID,
                         boxName: box.name,
                         simPort: box.simPort,
                         contact: contact
-                    ) { chosenColor, chosenSecondary, cardUid in
-                        store.pairNfcCard(
-                            boxID: boxID,
-                            contactID: contact.id,
-                            color: chosenColor,
-                            secondaryColor: chosenSecondary,
-                            cardUid: cardUid
-                        )
+                    ) {
                         Task {
                             if box.simPort != nil {
                                 await store.syncSimulatedBoxes()
@@ -602,24 +594,47 @@ struct BoxDetailView: View {
     }
 }
 
-/// 3-step NFC photo card wizard (`PRODUCT.md` Journey 4):
-/// 1) Record spoken name -> 2) Pick 1 of 8 calibrated LED colors -> 3) Place blank card on box.
-private struct NfcCardPairingSheet: View {
+/// Unified Contact Sheet: independently edit a person's display name, spoken voice label
+/// (re-record or listen to existing box audio), uni/duotone LED colors (live preview),
+/// physical NFC photo card (pair, replace, or unlink without re-recording), or revoke access.
+private struct ContactEditorSheet: View {
     @Bindable var store: CoucouAppStore
     let boxID: UUID
     let boxName: String
     let simPort: Int?
     let contact: FamilyContactItem
-    let onPaired: (CoucouContactColor, CoucouContactColor?, String?) -> Void
+    let onChanged: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var step = 1
-    @State private var isRecordingLabel = false
-    @State private var recordedLabelPcm: [Int16] = []
+
+    // Editable drafts
+    @State private var draftName: String
     @State private var selectedColor: CoucouContactColor
     @State private var selectedSecondaryColor: CoucouContactColor?
-    @State private var waitingForBoxCard = false
-    @State private var pairingError: String?
+    @State private var recordedLabelPcm: [Int16] = []
+
+    // Baseline values (updated after every save so `hasUnsavedChanges` stays accurate)
+    @State private var savedName: String
+    @State private var savedColor: CoucouContactColor
+    @State private var savedSecondaryColor: CoucouContactColor?
+    @State private var hasSpokenNameOnBox: Bool
+    @State private var currentCardUid: String?
+
+    // Audio recording / playback state
+    @State private var isRecordingLabel = false
+    @State private var pressStartedAt: Date?
+    @State private var cachedBoxSpokenPcm: [Int16]?
+    @State private var isFetchingSpokenAudio = false
+
+    // Async action & modal state
+    @State private var isSaving = false
+    @State private var isUnlinkingCard = false
+    @State private var isRevoking = false
+    @State private var showNfcTapSheet = false
+    @State private var showUnlinkConfirm = false
+    @State private var showRevokeConfirm = false
+    @State private var statusBanner: String?
+    @State private var errorMessage: String?
 
     init(
         store: CoucouAppStore,
@@ -627,20 +642,53 @@ private struct NfcCardPairingSheet: View {
         boxName: String,
         simPort: Int?,
         contact: FamilyContactItem,
-        onPaired: @escaping (CoucouContactColor, CoucouContactColor?, String?) -> Void
+        onChanged: @escaping () -> Void
     ) {
         self.store = store
         self.boxID = boxID
         self.boxName = boxName
         self.simPort = simPort
         self.contact = contact
-        self.onPaired = onPaired
+        self.onChanged = onChanged
+        self._draftName = State(initialValue: contact.name)
         self._selectedColor = State(initialValue: contact.color)
         self._selectedSecondaryColor = State(initialValue: contact.secondaryColor)
+        self._savedName = State(initialValue: contact.name)
+        self._savedColor = State(initialValue: contact.color)
+        self._savedSecondaryColor = State(initialValue: contact.secondaryColor)
+        self._hasSpokenNameOnBox = State(initialValue: contact.hasSpokenName)
+        self._currentCardUid = State(initialValue: contact.cardUid)
+    }
+
+    private var trimmedDraftName: String {
+        draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedSecondary: CoucouContactColor? {
+        selectedSecondaryColor == selectedColor ? nil : selectedSecondaryColor
+    }
+
+    private var hasUnsavedChanges: Bool {
+        trimmedDraftName != savedName
+            || selectedColor != savedColor
+            || normalizedSecondary != savedSecondaryColor
+            || !recordedLabelPcm.isEmpty
+    }
+
+    private var isCurrentUser: Bool {
+        guard let peerHex = contact.peerNodeIdHex, let myHex = store.localNodeIdHex else {
+            return false
+        }
+        return peerHex == myHex
+    }
+
+    private var roleBadgeLabel: String {
+        if contact.isBox { return "Boîte Coucou" }
+        return contact.isAdmin ? "Parent admin" : "Contact"
     }
 
     private var colorPreviewCaption: String {
-        if let sec = selectedSecondaryColor, sec != selectedColor {
+        if let sec = normalizedSecondary {
             return "Duotone en direct sur \(boxName) : \(selectedColor.frenchName) & \(sec.frenchName)"
         }
         return "Couleur unie en direct sur \(boxName) : \(selectedColor.frenchName)"
@@ -648,202 +696,584 @@ private struct NfcCardPairingSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 24) {
-                if step == 1 {
-                    Text("Enregistrer le prénom vocal")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    Text("La boîte prononcera votre voix quand l’enfant posera la carte photo de \(contact.name).")
-                        .foregroundStyle(CoucouTheme.inkSecondary)
-
-                    HStack(spacing: 12) {
-                        Button {
-                            if !isRecordingLabel {
-                                isRecordingLabel = true
-                                Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
-                            } else {
-                                isRecordingLabel = false
-                                let pcm = IOSVoiceAudioEngine.shared.stopRecording()
-                                recordedLabelPcm = pcm.isEmpty ? [100, -100, 100] : pcm
-                            }
-                        } label: {
-                            Label(
-                                isRecordingLabel ? "Arrêter l’enregistrement" : (recordedLabelPcm.isEmpty ? "Dire « \(contact.name) »" : "Réenregistrer"),
-                                systemImage: isRecordingLabel ? "stop.fill" : "mic.fill"
-                            )
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 54)
-                            .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        if !recordedLabelPcm.isEmpty && !isRecordingLabel {
-                            Button {
-                                IOSVoiceAudioEngine.shared.play(pcm: recordedLabelPcm)
-                            } label: {
-                                Image(systemName: "play.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                    .frame(width: 54, height: 54)
-                                    .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Réécouter le prénom enregistré")
-                        }
-                    }
-
-                    Spacer()
-
-                    Button("Continuer") { step = 2 }
-                        .buttonStyle(.borderedProminent)
-                        .tint(CoucouTheme.talkRedFill)
-                        .controlSize(.large)
-                        .frame(maxWidth: .infinity)
-                        .disabled(recordedLabelPcm.isEmpty || isRecordingLabel)
-                } else if step == 2 {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text("Couleur(s) de la carte NFC")
-                                .font(.title2.bold())
-                                .fontDesign(.rounded)
-
-                            LiveLedRingPreview(
-                                ringColor: selectedColor.uiColor,
-                                secondaryRingColor: selectedSecondaryColor?.uiColor,
-                                primaryNeedsStroke: selectedColor == .neige,
-                                secondaryNeedsStroke: selectedSecondaryColor == .neige,
-                                centerSymbol: "sparkles",
-                                caption: colorPreviewCaption
-                            )
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Couleur principale")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(CoucouTheme.inkPrimary)
-
-                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
-                                    ForEach(CoucouContactColor.allCases) { color in
-                                        colorSwatchButton(
-                                            color: color,
-                                            isSelected: selectedColor == color
-                                        ) {
-                                            selectedColor = color
-                                            if selectedSecondaryColor == color {
-                                                selectedSecondaryColor = nil
-                                            }
-                                            triggerLiveLedPreview()
-                                        }
-                                    }
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("2e couleur (Duotone — optionnel)")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(CoucouTheme.inkPrimary)
-                                    Spacer()
-                                    if selectedSecondaryColor != nil {
-                                        Button("Uni") {
-                                            selectedSecondaryColor = nil
-                                            triggerLiveLedPreview()
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(CoucouTheme.talkRedGlyph)
-                                    }
-                                }
-
-                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
-                                    Button {
-                                        selectedSecondaryColor = nil
-                                        triggerLiveLedPreview()
-                                    } label: {
-                                        VStack(spacing: 6) {
-                                            Circle()
-                                                .fill(CoucouTheme.surfaceSubtle)
-                                                .frame(width: 38, height: 38)
-                                                .overlay(
-                                                    Image(systemName: "circle.slash")
-                                                        .font(.subheadline.weight(.semibold))
-                                                        .foregroundStyle(CoucouTheme.inkSecondary)
-                                                )
-                                                .overlay(
-                                                    Circle()
-                                                        .stroke(CoucouTheme.inkPrimary, lineWidth: selectedSecondaryColor == nil ? 2.5 : 0)
-                                                        .padding(-3)
-                                                )
-                                            Text("Uni")
-                                                .font(.caption2)
-                                                .foregroundStyle(CoucouTheme.inkSecondary)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    ForEach(CoucouContactColor.allCases.filter { $0 != selectedColor }) { color in
-                                        colorSwatchButton(
-                                            color: color,
-                                            isSelected: selectedSecondaryColor == color
-                                        ) {
-                                            selectedSecondaryColor = color
-                                            triggerLiveLedPreview()
-                                        }
-                                    }
-                                }
-                            }
-
-                            Button("Passer à la carte NFC") {
-                                step = 3
-                                Task { await startLiveBoxPairingAndPoll() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(CoucouTheme.talkRedFill)
-                            .controlSize(.large)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 6)
-                        }
-                    }
-                } else {
-                    Text("Poser la carte sur la boîte")
-                        .font(.title2.bold())
-                        .fontDesign(.rounded)
-                    Text(
-                        simPort != nil
-                        ? "Dans CoucouSimulator.app (sur votre Mac), cliquez maintenant sur le bouton « Poser une carte vierge » qui vient d’apparaître sous l’anneau LED."
-                        : "Posez une carte NFC vierge sur \(boxName). Dès qu’elle émet un carillon et dit « \(contact.name) ! », c’est prêt."
-                    )
-                    .foregroundStyle(CoucouTheme.inkSecondary)
-
-                    LiveLedRingPreview(
-                        ringColor: selectedColor.uiColor,
-                        secondaryRingColor: selectedSecondaryColor?.uiColor,
-                        primaryNeedsStroke: selectedColor == .neige,
-                        secondaryNeedsStroke: selectedSecondaryColor == .neige,
-                        centerSymbol: "wave.3.up",
-                        caption: waitingForBoxCard ? "Boîte prête — posez la carte sur l’anneau lumineux…" : "Activation du lecteur NFC sur la boîte…"
-                    )
-
-                    if let pairingError {
-                        Text(pairingError)
+            List {
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(CoucouTheme.talkRedGlyph)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .listRowBackground(CoucouTheme.talkRedFill.opacity(0.08))
+                } else if let statusBanner {
+                    Section {
+                        Label(statusBanner, systemImage: "checkmark.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(CoucouTheme.statusOnline)
+                    }
+                    .listRowBackground(CoucouTheme.statusOnline.opacity(0.08))
+                }
 
-                    Spacer()
+                // 1. Identity & editable display name
+                Section("Identité") {
+                    HStack(spacing: 14) {
+                        CoucouHaloAvatar(
+                            name: trimmedDraftName.isEmpty ? contact.name : trimmedDraftName,
+                            color: selectedColor,
+                            secondaryColor: normalizedSecondary,
+                            size: 52
+                        )
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("Prénom affiché", text: $draftName)
+                                .font(.headline)
+                                .fontDesign(.rounded)
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                                .textInputAutocapitalization(.words)
+                                .disableAutocorrection(true)
+
+                            Text(roleBadgeLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(CoucouTheme.surfaceSubtle, in: Capsule())
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(CoucouTheme.surface)
+                }
+
+                // 2. Spoken Voice Label (record, replay draft or fetch & play existing box audio)
+                Section {
+                    HStack {
+                        Label("Prénom vocal", systemImage: "waveform")
+                            .foregroundStyle(CoucouTheme.inkPrimary)
+                        Spacer()
+                        if !recordedLabelPcm.isEmpty {
+                            Text("Nouveau • à enregistrer")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.statusOffline)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(CoucouTheme.statusOffline.opacity(0.14), in: Capsule())
+                        } else if hasSpokenNameOnBox {
+                            Label("Enregistré", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.statusOnline)
+                        } else {
+                            Text("À configurer")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.statusOffline)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(CoucouTheme.statusOffline.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    .listRowBackground(CoucouTheme.surface)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            // Supports BOTH quick tap-to-start/stop AND press-and-hold!
+                            HStack(spacing: 8) {
+                                Image(systemName: isRecordingLabel ? "stop.fill" : "mic.fill")
+                                Text(
+                                    isRecordingLabel
+                                        ? "Relâcher ou toucher pour arrêter"
+                                        : (recordedLabelPcm.isEmpty && !hasSpokenNameOnBox
+                                           ? "Dire « \(trimmedDraftName.isEmpty ? contact.name : trimmedDraftName) »"
+                                           : "Réenregistrer la voix")
+                                )
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .padding(.horizontal, 12)
+                            .background(
+                                isRecordingLabel ? CoucouTheme.talkRedGlyph : CoucouTheme.talkRedFill,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        guard pressStartedAt == nil else { return }
+                                        pressStartedAt = Date()
+                                        if !isRecordingLabel {
+                                            startSpokenRecording()
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        let held = pressStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+                                        pressStartedAt = nil
+                                        if isRecordingLabel && held >= 0.35 {
+                                            stopSpokenRecording()
+                                        } else if isRecordingLabel && held < 0.35 {
+                                            // If we were ALREADY recording before this quick tap, stop;
+                                            // if this quick tap just started recording, keep recording until next tap!
+                                            if shouldStopOnNextTap {
+                                                stopSpokenRecording()
+                                            } else {
+                                                shouldStopOnNextTap = true
+                                            }
+                                        }
+                                    }
+                            )
+
+                            if (!recordedLabelPcm.isEmpty || hasSpokenNameOnBox) && !isRecordingLabel {
+                                Button {
+                                    Task { await playCurrentSpokenName() }
+                                } label: {
+                                    Group {
+                                        if isFetchingSpokenAudio {
+                                            ProgressView()
+                                                .tint(.white)
+                                        } else {
+                                            Image(systemName: "play.fill")
+                                                .font(.headline)
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    .frame(width: 48, height: 48)
+                                    .background(CoucouTheme.listenGreenFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isFetchingSpokenAudio)
+                                .accessibilityLabel("Écouter le prénom vocal")
+                            }
+                        }
+
+                        if !recordedLabelPcm.isEmpty {
+                            HStack {
+                                let secs = max(1, Int((Double(recordedLabelPcm.count) / 24_000.0).rounded()))
+                                Text("Nouvelle prise prête (~\(secs) s) — appuyez sur Enregistrer.")
+                                    .font(.caption)
+                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                                Spacer()
+                                Button("Annuler la prise") {
+                                    recordedLabelPcm = []
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                .buttonStyle(.plain)
+                            }
+                        } else if hasSpokenNameOnBox {
+                            Text("Si vous ne réenregistrez pas, la voix actuelle sur la boîte est conservée.")
+                                .font(.caption)
+                                .foregroundStyle(CoucouTheme.inkTertiary)
+                        } else {
+                            Text("Maintenez le bouton (ou touchez pour démarrer/arrêter) afin que la boîte annonce ce prénom.")
+                                .font(.caption)
+                                .foregroundStyle(CoucouTheme.inkTertiary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(CoucouTheme.surface)
+                } header: {
+                    Text("Prénom vocal")
+                }
+
+                // 3. LED Colors (Uni or Duotone, live preview on box)
+                Section("Couleur(s) LED de la carte") {
+                    VStack(alignment: .leading, spacing: 16) {
+                        LiveLedRingPreview(
+                            ringColor: selectedColor.uiColor,
+                            secondaryRingColor: normalizedSecondary?.uiColor,
+                            primaryNeedsStroke: selectedColor == .neige,
+                            secondaryNeedsStroke: normalizedSecondary == .neige,
+                            centerSymbol: "sparkles",
+                            caption: colorPreviewCaption
+                        )
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Couleur principale")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                                ForEach(CoucouContactColor.allCases) { color in
+                                    colorSwatchButton(
+                                        color: color,
+                                        isSelected: selectedColor == color
+                                    ) {
+                                        selectedColor = color
+                                        if selectedSecondaryColor == color {
+                                            selectedSecondaryColor = nil
+                                        }
+                                        triggerLiveLedPreview()
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("2e couleur (Duotone — optionnel)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.inkPrimary)
+                                Spacer()
+                                if normalizedSecondary != nil {
+                                    Button("Uni") {
+                                        selectedSecondaryColor = nil
+                                        triggerLiveLedPreview()
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(CoucouTheme.talkRedGlyph)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 12) {
+                                Button {
+                                    selectedSecondaryColor = nil
+                                    triggerLiveLedPreview()
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        Circle()
+                                            .fill(CoucouTheme.surfaceSubtle)
+                                            .frame(width: 36, height: 36)
+                                            .overlay(
+                                                Image(systemName: "circle.slash")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(CoucouTheme.inkSecondary)
+                                            )
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(CoucouTheme.inkPrimary, lineWidth: normalizedSecondary == nil ? 2.5 : 0)
+                                                    .padding(-3)
+                                            )
+                                        Text("Uni")
+                                            .font(.caption2)
+                                            .foregroundStyle(CoucouTheme.inkSecondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                ForEach(CoucouContactColor.allCases.filter { $0 != selectedColor }) { color in
+                                    colorSwatchButton(
+                                        color: color,
+                                        isSelected: normalizedSecondary == color
+                                    ) {
+                                        selectedSecondaryColor = color
+                                        triggerLiveLedPreview()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .listRowBackground(CoucouTheme.surface)
+                }
+
+                // 4. Physical NFC Photo Card (independent pair / replace / unlink)
+                Section {
+                    HStack {
+                        Label(
+                            currentCardUid != nil ? "Carte NFC associée" : "Aucune carte NFC",
+                            systemImage: currentCardUid != nil ? "wave.3.up.circle.fill" : "wave.3.up.circle"
+                        )
+                        .foregroundStyle(currentCardUid != nil ? CoucouTheme.statusOnline : CoucouTheme.inkPrimary)
+                        Spacer()
+                        if let uid = currentCardUid {
+                            Text("•••\(uid.suffix(6))")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(CoucouTheme.inkSecondary)
+                        } else {
+                            Text("À configurer")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.statusOffline)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(CoucouTheme.statusOffline.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    .listRowBackground(CoucouTheme.surface)
+
+                    Button {
+                        Task { await prepareAndOpenNfcTapSheet() }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wave.3.right.circle.fill")
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                            Text(currentCardUid == nil ? "Associer une carte NFC" : "Remplacer la carte NFC")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        }
+                    }
+                    .disabled(isSaving || isRecordingLabel)
+                    .listRowBackground(CoucouTheme.surface)
+
+                    if currentCardUid != nil && simPort == nil {
+                        Button(role: .destructive) {
+                            showUnlinkConfirm = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                if isUnlinkingCard {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "link.badge.minus")
+                                }
+                                Text("Dissocier la carte NFC")
+                            }
+                        }
+                        .disabled(isUnlinkingCard || isSaving)
+                        .listRowBackground(CoucouTheme.surface)
+                    }
+                } header: {
+                    Text("Carte photo NFC")
+                } footer: {
+                    Text("Vous pouvez associer, remplacer ou dissocier la carte NFC indépendamment du prénom vocal et des couleurs.")
+                }
+
+                // 5. Danger zone: Remove / revoke contact from the box (guarded against self-lockout)
+                if simPort == nil {
+                    Section {
+                        if isCurrentUser {
+                            HStack(spacing: 10) {
+                                Image(systemName: "person.badge.shield.checkmark.fill")
+                                    .foregroundStyle(CoucouTheme.inkTertiary)
+                                Text("C’est votre compte administrateur — vous ne pouvez pas vous retirer vous-même.")
+                                    .font(.footnote)
+                                    .foregroundStyle(CoucouTheme.inkTertiary)
+                            }
+                            .listRowBackground(CoucouTheme.surface)
+                        } else {
+                            Button(role: .destructive) {
+                                showRevokeConfirm = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if isRevoking {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "person.crop.circle.badge.xmark")
+                                    }
+                                    Text("Retirer « \(trimmedDraftName.isEmpty ? contact.name : trimmedDraftName) » de la boîte")
+                                }
+                            }
+                            .disabled(isRevoking || isSaving)
+                            .listRowBackground(CoucouTheme.surface)
+                        }
+                    }
                 }
             }
-            .padding(24)
-            .background(CoucouTheme.canvas.ignoresSafeArea())
+            .scrollContentBackground(.hidden)
+            .background(CoucouTheme.canvas)
+            .navigationTitle(trimmedDraftName.isEmpty ? contact.name : trimmedDraftName)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Fermer") {
-                        if simPort == nil {
-                            Task { await store.cancelRealNfcPairing(boxID: boxID) }
+                        if isRecordingLabel {
+                            _ = IOSVoiceAudioEngine.shared.stopRecording()
+                            isRecordingLabel = false
                         }
                         dismiss()
                     }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Button("Enregistrer") {
+                            Task { await saveProfileEdits(dismissOnSuccess: true) }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(!hasUnsavedChanges || isRecordingLabel || trimmedDraftName.isEmpty)
+                    }
+                }
             }
+            .confirmationDialog(
+                "Dissocier la carte NFC de « \(trimmedDraftName.isEmpty ? contact.name : trimmedDraftName) » ?",
+                isPresented: $showUnlinkConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Dissocier la carte", role: .destructive) {
+                    Task { await unlinkNfcCard() }
+                }
+                Button("Annuler", role: .cancel) {}
+            } message: {
+                Text("La carte physique pourra être réutilisée pour quelqu’un d’autre. Le contact, sa voix et ses messages restent intacts sur \(boxName).")
+            }
+            .confirmationDialog(
+                "Retirer « \(trimmedDraftName.isEmpty ? contact.name : trimmedDraftName) » de \(boxName) ?",
+                isPresented: $showRevokeConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Retirer de la boîte", role: .destructive) {
+                    Task { await revokeContact() }
+                }
+                Button("Annuler", role: .cancel) {}
+            } message: {
+                Text("Ce contact n’aura plus accès à \(boxName) et sa carte NFC sera immédiatement désactivée.")
+            }
+            .sheet(isPresented: $showNfcTapSheet) {
+                NfcTapSubSheet(
+                    store: store,
+                    boxID: boxID,
+                    boxName: boxName,
+                    simPort: simPort,
+                    contactName: trimmedDraftName.isEmpty ? contact.name : trimmedDraftName,
+                    peerNodeIdHex: contact.peerNodeIdHex,
+                    primaryColor: selectedColor,
+                    secondaryColor: normalizedSecondary,
+                    previousCardUid: currentCardUid
+                ) { newUid in
+                    currentCardUid = newUid
+                    statusBanner = "Carte NFC associée ✓"
+                    errorMessage = nil
+                    onChanged()
+                }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+
+    @State private var shouldStopOnNextTap = false
+
+    private func startSpokenRecording() {
+        errorMessage = nil
+        statusBanner = nil
+        shouldStopOnNextTap = false
+        isRecordingLabel = true
+        Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
+    }
+
+    private func stopSpokenRecording() {
+        isRecordingLabel = false
+        shouldStopOnNextTap = false
+        let pcm = IOSVoiceAudioEngine.shared.stopRecording()
+        if !pcm.isEmpty {
+            recordedLabelPcm = pcm
+        }
+    }
+
+    private func playCurrentSpokenName() async {
+        errorMessage = nil
+        if !recordedLabelPcm.isEmpty {
+            IOSVoiceAudioEngine.shared.play(pcm: recordedLabelPcm)
+            return
+        }
+        if let cached = cachedBoxSpokenPcm, !cached.isEmpty {
+            IOSVoiceAudioEngine.shared.play(pcm: cached)
+            return
+        }
+        guard simPort == nil, let peerHex = contact.peerNodeIdHex else { return }
+        isFetchingSpokenAudio = true
+        defer { isFetchingSpokenAudio = false }
+        do {
+            let pcm = try await store.fetchRealSpokenLabelPcm(boxID: boxID, peerNodeIdHex: peerHex)
+            if pcm.isEmpty {
+                errorMessage = "Aucun enregistrement vocal trouvé sur la boîte."
+            } else {
+                cachedBoxSpokenPcm = pcm
+                IOSVoiceAudioEngine.shared.play(pcm: pcm)
+            }
+        } catch {
+            errorMessage = error.coucouFriendlyMessage
+        }
+    }
+
+    @discardableResult
+    private func saveProfileEdits(dismissOnSuccess: Bool) async -> Bool {
+        errorMessage = nil
+        statusBanner = nil
+        let finalName = trimmedDraftName
+        guard !finalName.isEmpty else { return false }
+
+        if simPort != nil {
+            store.pairNfcCard(
+                boxID: boxID,
+                contactID: contact.id,
+                color: selectedColor,
+                secondaryColor: normalizedSecondary,
+                cardUid: currentCardUid
+            )
+            savedName = finalName
+            savedColor = selectedColor
+            savedSecondaryColor = normalizedSecondary
+            if !recordedLabelPcm.isEmpty {
+                cachedBoxSpokenPcm = recordedLabelPcm
+                recordedLabelPcm = []
+                hasSpokenNameOnBox = true
+            }
+            onChanged()
+            if dismissOnSuccess { dismiss() }
+            return true
+        }
+
+        guard let peerHex = contact.peerNodeIdHex else { return false }
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            try await store.updateRealContact(
+                boxID: boxID,
+                peerNodeIdHex: peerHex,
+                displayName: finalName,
+                color: selectedColor,
+                secondaryColor: normalizedSecondary,
+                spokenPcm: recordedLabelPcm
+            )
+            savedName = finalName
+            savedColor = selectedColor
+            savedSecondaryColor = normalizedSecondary
+            if !recordedLabelPcm.isEmpty {
+                cachedBoxSpokenPcm = recordedLabelPcm
+                recordedLabelPcm = []
+                hasSpokenNameOnBox = true
+            }
+            statusBanner = "Modifications enregistrées sur \(boxName) ✓"
+            onChanged()
+            if dismissOnSuccess {
+                dismiss()
+            }
+            return true
+        } catch {
+            errorMessage = error.coucouFriendlyMessage
+            return false
+        }
+    }
+
+    private func prepareAndOpenNfcTapSheet() async {
+        errorMessage = nil
+        if hasUnsavedChanges {
+            let ok = await saveProfileEdits(dismissOnSuccess: false)
+            guard ok else { return }
+        }
+        showNfcTapSheet = true
+    }
+
+    private func unlinkNfcCard() async {
+        guard let peerHex = contact.peerNodeIdHex else { return }
+        errorMessage = nil
+        statusBanner = nil
+        isUnlinkingCard = true
+        defer { isUnlinkingCard = false }
+        do {
+            try await store.removeRealNfcCard(boxID: boxID, peerNodeIdHex: peerHex)
+            currentCardUid = nil
+            statusBanner = "Carte NFC dissociée ✓"
+            onChanged()
+        } catch {
+            errorMessage = error.coucouFriendlyMessage
+        }
+    }
+
+    private func revokeContact() async {
+        guard let peerHex = contact.peerNodeIdHex else { return }
+        errorMessage = nil
+        isRevoking = true
+        defer { isRevoking = false }
+        do {
+            try await store.revokeRealPeer(boxID: boxID, peerNodeIdHex: peerHex)
+            onChanged()
+            dismiss()
+        } catch {
+            errorMessage = error.coucouFriendlyMessage
         }
     }
 
@@ -856,7 +1286,7 @@ private struct NfcCardPairingSheet: View {
             VStack(spacing: 6) {
                 Circle()
                     .fill(color.uiColor)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .overlay(
                         Circle()
                             .stroke(color == .neige ? CoucouTheme.inkTertiary.opacity(0.5) : Color.clear, lineWidth: 1)
@@ -886,15 +1316,85 @@ private struct NfcCardPairingSheet: View {
                 await store.previewRealBoxLed(
                     boxID: boxID,
                     color: selectedColor,
-                    secondaryColor: selectedSecondaryColor
+                    secondaryColor: normalizedSecondary
                 )
             }
         }
     }
+}
 
-    private func startLiveBoxPairingAndPoll() async {
+/// Focused `.medium` sub-sheet presented while waiting for the parent to tap an NFC card on the box.
+private struct NfcTapSubSheet: View {
+    @Bindable var store: CoucouAppStore
+    let boxID: UUID
+    let boxName: String
+    let simPort: Int?
+    let contactName: String
+    let peerNodeIdHex: String?
+    let primaryColor: CoucouContactColor
+    let secondaryColor: CoucouContactColor?
+    let previousCardUid: String?
+    let onPaired: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var waitingForBoxCard = false
+    @State private var pairingError: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Text(
+                    simPort != nil
+                        ? "Dans CoucouSimulator.app (sur votre Mac), cliquez sur « Poser une carte vierge »."
+                        : "Posez la carte NFC sur l’anneau de \(boxName). Dès qu’elle émet un carillon, c’est associé."
+                )
+                .font(.subheadline)
+                .foregroundStyle(CoucouTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+
+                LiveLedRingPreview(
+                    ringColor: primaryColor.uiColor,
+                    secondaryRingColor: secondaryColor?.uiColor,
+                    primaryNeedsStroke: primaryColor == .neige,
+                    secondaryNeedsStroke: secondaryColor == .neige,
+                    centerSymbol: "wave.3.up",
+                    caption: waitingForBoxCard
+                        ? "Boîte prête — posez la carte sur l’anneau lumineux…"
+                        : "Activation du lecteur NFC sur \(boxName)…"
+                )
+
+                if let pairingError {
+                    Text(pairingError)
+                        .font(.footnote)
+                        .foregroundStyle(CoucouTheme.talkRedGlyph)
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(CoucouTheme.canvas.ignoresSafeArea())
+            .navigationTitle("Carte NFC • \(contactName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annuler") {
+                        if simPort == nil {
+                            Task { await store.cancelRealNfcPairing(boxID: boxID) }
+                        }
+                        dismiss()
+                    }
+                }
+            }
+            .task {
+                await startAndPollNfcPairing()
+            }
+        }
+    }
+
+    private func startAndPollNfcPairing() async {
         pairingError = nil
-        guard let peerHex = contact.peerNodeIdHex else { return }
+        guard let peerHex = peerNodeIdHex else { return }
 
         #if DEBUG && targetEnvironment(simulator)
         if let port = simPort {
@@ -902,14 +1402,15 @@ private struct NfcCardPairingSheet: View {
             try? await SimBoxBridgeClient.startNfcPairing(
                 port: port,
                 peerNodeIdHex: peerHex,
-                colorId: selectedColor.rawValue
+                colorId: primaryColor.rawValue
             )
             for _ in 0..<45 {
+                if Task.isCancelled { return }
                 try? await Task.sleep(for: .milliseconds(750))
                 if let status = try? await SimBoxBridgeClient.fetchStatus(port: port),
                    let peer = status.peers.first(where: { $0.node_id_hex == peerHex }),
                    let uid = peer.card_uid {
-                    onPaired(selectedColor, selectedSecondaryColor, uid)
+                    onPaired(uid)
                     dismiss()
                     return
                 }
@@ -919,26 +1420,21 @@ private struct NfcCardPairingSheet: View {
         }
         #endif
 
-        // Physical Raspberry Pi 3B over real `iroh` AdminCommand!
-        let previousUid = contact.cardUid
         do {
-            try await store.updateContactAndStartRealNfcPairing(
-                boxID: boxID,
-                peerNodeIdHex: peerHex,
-                displayName: contact.name,
-                color: selectedColor,
-                secondaryColor: selectedSecondaryColor,
-                spokenPcm: recordedLabelPcm
-            )
+            try await store.startRealNfcPairingOnly(boxID: boxID, peerNodeIdHex: peerHex)
             waitingForBoxCard = true
             for _ in 0..<35 {
+                if Task.isCancelled { return }
                 try? await Task.sleep(for: .milliseconds(900))
                 await store.refreshRealBoxState(boxID: boxID)
                 if let updatedBox = store.managedBoxes.first(where: { $0.id == boxID }),
                    let updatedPeer = updatedBox.contacts.first(where: { $0.peerNodeIdHex == peerHex }),
                    let newUid = updatedPeer.cardUid,
-                   (previousUid == nil || newUid != previousUid) {
-                    onPaired(selectedColor, selectedSecondaryColor, newUid)
+                   (previousCardUid == nil || newUid != previousCardUid) {
+                    #if canImport(UIKit)
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    #endif
+                    onPaired(newUid)
                     dismiss()
                     return
                 }

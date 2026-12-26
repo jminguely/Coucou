@@ -756,6 +756,18 @@ async fn handle_admin_command(
             Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
             Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
         },
+        AdminCommand::RemoveNfcCard { peer_node_id } => {
+            match st.remove_nfc_card_for_peer(&peer_node_id) {
+                Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
+                Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
+            }
+        }
+        AdminCommand::GetSpokenLabel { peer_node_id } => {
+            match st.read_spoken_label(&peer_node_id) {
+                Ok(audio_bytes) => WireFrame::AdminResult(AdminResult::SpokenLabel { audio_bytes }),
+                Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
+            }
+        }
         AdminCommand::UpdateContact {
             peer_node_id,
             display_name,

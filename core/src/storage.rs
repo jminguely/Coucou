@@ -354,6 +354,15 @@ impl CoucouStore {
         Ok(())
     }
 
+    /// Removes only the physical NFC card mapping for `peer_node_id`, preserving the peer & messages.
+    pub fn remove_nfc_card_for_peer(&self, peer_node_id: &[u8; 32]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM nfc_cards WHERE peer_node_id = ?1",
+            params![peer_node_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
     pub fn resolve_nfc_card(&self, card_uid: &str) -> Result<Option<PeerRecord>> {
         self.conn
             .query_row(
@@ -909,6 +918,31 @@ mod tests {
         assert!(store.read_inbox_audio(old_read_1).is_err());
         assert_eq!(store.read_inbox_audio(old_read_2)?, b"OggS-2");
         assert_eq!(store.read_inbox_audio(old_unread)?, b"OggS-3");
+        Ok(())
+    }
+
+    #[test]
+    fn remove_nfc_card_preserves_peer_spoken_label_and_messages() -> Result<()> {
+        let dir = TempDir::new()?;
+        let (store, _id) = CoucouStore::open(dir.path(), "pi3b-serial-002", None)?;
+        let mamie = DeviceIdentity::generate();
+        store.upsert_peer(
+            &mamie.signed_card("Mamie", DeviceKind::Phone),
+            PeerRole::Contact,
+            ContactColor::Ciel,
+            1_000,
+        )?;
+        store.save_spoken_label(&mamie.node_id(), b"label-audio")?;
+        store.assign_nfc_card("04AABBCC112233", &mamie.node_id(), 1_000)?;
+        assert!(store.resolve_nfc_card("04AABBCC112233")?.is_some());
+
+        store.remove_nfc_card_for_peer(&mamie.node_id())?;
+        assert!(store.resolve_nfc_card("04AABBCC112233")?.is_none());
+        assert!(store.get_peer(&mamie.node_id())?.is_some());
+        assert_eq!(
+            store.read_spoken_label(&mamie.node_id())?,
+            Some(b"label-audio".to_vec())
+        );
         Ok(())
     }
 }

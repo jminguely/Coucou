@@ -131,6 +131,10 @@ public final class CoucouAppStore {
         conversations.reduce(0) { $0 + $1.unreadCount }
     }
 
+    public var localNodeIdHex: String? {
+        rustClient?.nodeIdHex()
+    }
+
     public init() {
         restorePersistedProfileIfAny()
     }
@@ -504,6 +508,58 @@ public final class CoucouAppStore {
         }.value
     }
 
+    public func updateRealContact(
+        boxID: UUID,
+        peerNodeIdHex: String,
+        displayName: String,
+        color: CoucouContactColor,
+        secondaryColor: CoucouContactColor? = nil,
+        spokenPcm: [Int16] = []
+    ) async throws {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
+        }
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? "Contact" : trimmedName
+        let ffiColor = Self.ffiColor(from: color)
+        let ffiSec = (secondaryColor == color ? nil : secondaryColor).map { Self.ffiColor(from: $0) }
+        try await Task.detached {
+            try client.adminUpdateContact(
+                boxIrohAddrJson: addrJson,
+                peerNodeIdHex: peerNodeIdHex,
+                displayName: finalName,
+                color: ffiColor,
+                secondaryColor: ffiSec,
+                spokenPcmI16: spokenPcm
+            )
+        }.value
+
+        if let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }),
+           let cIdx = managedBoxes[bIdx].contacts.firstIndex(where: { $0.peerNodeIdHex == peerNodeIdHex }) {
+            managedBoxes[bIdx].contacts[cIdx].name = finalName
+            managedBoxes[bIdx].contacts[cIdx].color = color
+            managedBoxes[bIdx].contacts[cIdx].secondaryColor = (secondaryColor == color ? nil : secondaryColor)
+            if !spokenPcm.isEmpty {
+                managedBoxes[bIdx].contacts[cIdx].hasSpokenName = true
+            }
+        }
+    }
+
+    public func startRealNfcPairingOnly(
+        boxID: UUID,
+        peerNodeIdHex: String
+    ) async throws {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
+        }
+        try await Task.detached {
+            try client.adminStartNfcPairing(
+                boxIrohAddrJson: addrJson,
+                peerNodeIdHex: peerNodeIdHex
+            )
+        }.value
+    }
+
     public func updateContactAndStartRealNfcPairing(
         boxID: UUID,
         peerNodeIdHex: String,
@@ -512,25 +568,93 @@ public final class CoucouAppStore {
         secondaryColor: CoucouContactColor? = nil,
         spokenPcm: [Int16]
     ) async throws {
+        try await updateRealContact(
+            boxID: boxID,
+            peerNodeIdHex: peerNodeIdHex,
+            displayName: displayName,
+            color: color,
+            secondaryColor: secondaryColor,
+            spokenPcm: spokenPcm
+        )
+        try await startRealNfcPairingOnly(boxID: boxID, peerNodeIdHex: peerNodeIdHex)
+    }
+
+    public func removeRealNfcCard(
+        boxID: UUID,
+        peerNodeIdHex: String
+    ) async throws {
         guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
             throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
         }
-        let ffiColor = Self.ffiColor(from: color)
-        let ffiSec = (secondaryColor == color ? nil : secondaryColor).map { Self.ffiColor(from: $0) }
+        do {
+            try await Task.detached {
+                try client.adminRemoveNfcCard(
+                    boxIrohAddrJson: addrJson,
+                    peerNodeIdHex: peerNodeIdHex
+                )
+            }.value
+        } catch {
+            let msg = error.coucouFriendlyMessage.lowercased()
+            if msg.contains("decode") || msg.contains("protocol") || msg.contains("variant") {
+                throw NSError(
+                    domain: "Coucou",
+                    code: 306,
+                    userInfo: [NSLocalizedDescriptionKey: "Mettez à jour la boîte en v0.3.6 pour dissocier une carte NFC sans supprimer le contact."]
+                )
+            }
+            throw error
+        }
+        if let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }),
+           let cIdx = managedBoxes[bIdx].contacts.firstIndex(where: { $0.peerNodeIdHex == peerNodeIdHex }) {
+            managedBoxes[bIdx].contacts[cIdx].hasNfcCard = false
+            managedBoxes[bIdx].contacts[cIdx].cardUid = nil
+        }
+    }
+
+    public func fetchRealSpokenLabelPcm(
+        boxID: UUID,
+        peerNodeIdHex: String
+    ) async throws -> [Int16] {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
+        }
+        do {
+            return try await Task.detached {
+                try client.adminGetSpokenLabelPcm(
+                    boxIrohAddrJson: addrJson,
+                    peerNodeIdHex: peerNodeIdHex
+                )
+            }.value
+        } catch {
+            let msg = error.coucouFriendlyMessage.lowercased()
+            if msg.contains("decode") || msg.contains("protocol") || msg.contains("variant") {
+                throw NSError(
+                    domain: "Coucou",
+                    code: 306,
+                    userInfo: [NSLocalizedDescriptionKey: "Mettez à jour la boîte en v0.3.6 pour réécouter le prénom vocal enregistré sur la boîte."]
+                )
+            }
+            throw error
+        }
+    }
+
+    public func revokeRealPeer(
+        boxID: UUID,
+        peerNodeIdHex: String
+    ) async throws {
+        guard let client = rustClient, let addrJson = boxIrohAddr(for: boxID) else {
+            throw NSError(domain: "Coucou", code: 2, userInfo: [NSLocalizedDescriptionKey: "Boîte non connectée via iroh."])
+        }
         try await Task.detached {
-            try client.adminUpdateContact(
-                boxIrohAddrJson: addrJson,
-                peerNodeIdHex: peerNodeIdHex,
-                displayName: displayName,
-                color: ffiColor,
-                secondaryColor: ffiSec,
-                spokenPcmI16: spokenPcm
-            )
-            try client.adminStartNfcPairing(
+            try client.adminRevokePeer(
                 boxIrohAddrJson: addrJson,
                 peerNodeIdHex: peerNodeIdHex
             )
         }.value
+        if let bIdx = managedBoxes.firstIndex(where: { $0.id == boxID }) {
+            managedBoxes[bIdx].contacts.removeAll { $0.peerNodeIdHex == peerNodeIdHex }
+        }
+        await refreshRealBoxState(boxID: boxID)
     }
 
     public func cancelRealNfcPairing(boxID: UUID) async {
