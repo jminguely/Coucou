@@ -237,9 +237,17 @@ enum PlaybackCmd {
 #[cfg(target_os = "linux")]
 struct ActiveRecording {
     child: Child,
-    stdout_reader: std::thread::JoinHandle<Vec<u8>>,
-    stderr_reader: std::thread::JoinHandle<String>,
+    stdout_reader: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_reader: Option<std::thread::JoinHandle<String>>,
     device: DetectedCaptureDevice,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -551,8 +559,8 @@ impl AudioHal for LinuxAlsaAudio {
             });
             self.active_record = Some(ActiveRecording {
                 child,
-                stdout_reader,
-                stderr_reader,
+                stdout_reader: Some(stdout_reader),
+                stderr_reader: Some(stderr_reader),
                 device: dev,
             });
         } else {
@@ -564,13 +572,21 @@ impl AudioHal for LinuxAlsaAudio {
 
     fn stop_recording(&mut self) -> Vec<i16> {
         let Some(mut rec) = self.active_record.take() else {
-            println!("  [MIC] No USB microphone connected — using fallback chime");
-            return synthesize_fallback_voice_pcm();
+            println!("  [MIC] No USB microphone connected — capture aborted");
+            return Vec::new();
         };
         let _ = rec.child.kill();
         let _ = rec.child.wait();
-        let raw = rec.stdout_reader.join().unwrap_or_default();
-        let err_msg = rec.stderr_reader.join().unwrap_or_default();
+        let raw = rec
+            .stdout_reader
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let err_msg = rec
+            .stderr_reader
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let (chunks, _) = raw.as_chunks::<2>();
         let pcm: Vec<i16> = chunks.iter().map(|p| i16::from_le_bytes(*p)).collect();
         if pcm.len() < 1200 {
@@ -586,7 +602,7 @@ impl AudioHal for LinuxAlsaAudio {
             );
             self.set_mic_status(format!("Erreur ({}) : {short_err}", rec.device.alsa_dev));
             self.capture_device = None;
-            synthesize_fallback_voice_pcm()
+            Vec::new()
         } else {
             // Trim 240 ms start (90 ms start beep + ALSA buffer + mechanical press click)
             // and 120 ms end (mechanical release click), with smooth 20 ms cosine fades.
@@ -680,19 +696,6 @@ fn synthesize_prompt_chime(prompt: SystemPrompt) -> Vec<i16> {
             synthesize_notes(&[(440.0, 110), (554.37, 110), (659.25, 160)], 19_000.0)
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn synthesize_fallback_voice_pcm() -> Vec<i16> {
-    synthesize_notes(
-        &[
-            (523.25, 220),
-            (659.25, 220),
-            (783.99, 260),
-            (1046.5, 420),
-        ],
-        11_000.0,
-    )
 }
 
 #[cfg(test)]

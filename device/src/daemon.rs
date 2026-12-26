@@ -186,6 +186,20 @@ impl ClockHal for SystemClockHal {
     }
 }
 
+fn now_utc_secs_fast() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn is_wlan0_online() -> bool {
+    fs::read_to_string("/sys/class/net/wlan0/operstate")
+        .map(|s| s.trim().eq_ignore_ascii_case("up"))
+        .unwrap_or(true)
+}
+
 /// Computes the deterministic short BLE advertising name (`Coucou-XXXX`) from the box NodeId.
 pub fn box_ble_name(identity: &coucou_core::crypto::DeviceIdentity) -> String {
     let short = &identity.node_id_hex()[..4].to_ascii_uppercase();
@@ -229,7 +243,7 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
     let (net_store, identity) = CoucouStore::open(data_dir, &serial, None)?;
     let ble_name = box_ble_name(&identity);
     let settings = net_store.get_settings()?;
-    let purged = net_store.run_retention_janitor(SystemClockHal::default().now_utc_secs())?;
+    let purged = net_store.run_retention_janitor(now_utc_secs_fast())?;
     if purged > 0 {
         println!("coucou-device: retention janitor purged {purged} expired message(s)");
     }
@@ -250,13 +264,6 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         .await?,
     );
 
-    // Confirm OTA slot healthy only AFTER SQLite + identity + iroh endpoint bind succeeded!
-    let _ = confirm_healthy_boot(app_dir);
-    sd_notify::notify_ready(&format!(
-        "Coucou '{}' online (NodeId {}…)",
-        settings.box_name,
-        &identity.node_id_hex()[..8]
-    ));
     println!(
         "coucou-device: '{}' online (NodeId {}…, BLE={})",
         settings.box_name,
@@ -264,21 +271,16 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
         ble_name
     );
 
-    // Spawn periodic systemd watchdog + hourly retention janitor
+    // Spawn hourly retention janitor (watchdog heartbeats live directly inside the hardware loop on Linux
+    // so systemd `WatchdogSec=30` catches hardware-loop deadlocks!).
     let janitor_store = Arc::clone(&net_store);
     tokio::spawn(async move {
-        let mut watchdog_tick = tokio::time::interval(Duration::from_secs(10));
         let mut janitor_tick = tokio::time::interval(Duration::from_secs(3600));
+        janitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = watchdog_tick.tick() => {
-                    sd_notify::notify_watchdog();
-                }
-                _ = janitor_tick.tick() => {
-                    if let Ok(st) = janitor_store.lock() {
-                        let _ = st.run_retention_janitor(SystemClockHal::default().now_utc_secs());
-                    }
-                }
+            janitor_tick.tick().await;
+            if let Ok(st) = janitor_store.lock() {
+                let _ = st.run_retention_janitor(now_utc_secs_fast());
             }
         }
     });
@@ -307,6 +309,12 @@ pub async fn run_daemon(data_dir: &Path, app_dir: &Path) -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = confirm_healthy_boot(app_dir);
+        sd_notify::notify_ready(&format!(
+            "Coucou '{}' online (NodeId {}…)",
+            settings.box_name,
+            &identity.node_id_hex()[..8]
+        ));
         let _ = (ble_name, admin_rx, mic_status);
         println!("coucou-device: running headless network-only daemon (Ctrl-C to exit)");
         let _ = tokio::signal::ctrl_c().await;
@@ -365,6 +373,11 @@ async fn run_linux_hardware_loop(
     )?;
 
     let mut buttons = LinuxGpioButtons::open()?;
+
+    // Confirm OTA slot healthy + notify systemd READY=1 strictly AFTER SPI0 LEDs, SQLite,
+    // controller, and GPIO buttons have all initialized cleanly!
+    let _ = confirm_healthy_boot(app_dir);
+    sd_notify::notify_ready("Coucou hardware loop active");
     let (nfc_tx, mut nfc_rx) = tokio::sync::mpsc::channel::<Option<String>>(8);
     match LinuxPn532I2c::open() {
         Ok(mut reader) => {
@@ -440,7 +453,7 @@ async fn run_linux_hardware_loop(
                     });
                     if let Some(addr) = target_addr {
                         let n = Arc::clone(node_ref);
-                        let now_utc = SystemClockHal::default().now_utc_secs();
+                        let now_utc = now_utc_secs_fast();
                         tokio::spawn(async move {
                             if let Ok(sent) = n.flush_outbox(&addr, &recipient_id, now_utc).await
                                 && sent > 0
@@ -458,7 +471,15 @@ async fn run_linux_hardware_loop(
         }
     };
 
+    let mut outbox_backoff = OutboxBackoff::default();
+    let mut next_outbox_retry_at = Instant::now() + Duration::from_secs(15);
+    let mut last_wifi_online = is_wlan0_online();
+    let _ = controller.handle(BoxEvent::WifiStatusChanged {
+        online: last_wifi_online,
+    });
+
     let mut interval = tokio::time::interval(Duration::from_millis(20));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if factory_reset_requested {
             println!("coucou-device: PHYSICAL FACTORY RESET confirmed (15s + R-G-G-R) — wiping /data user state!");
@@ -560,6 +581,9 @@ async fn run_linux_hardware_loop(
                         controller.clock_mut().force_refresh_timezone();
                         println!("  [ADMIN] Box timezone updated to '{tz}'");
                     }
+                    AdminHookEvent::SettingsUpdated => {
+                        controller.invalidate_settings_cache();
+                    }
                 }
             }
             Some(uid_opt) = nfc_rx.recv() => {
@@ -645,6 +669,55 @@ async fn run_linux_hardware_loop(
                 // 3. Advance state machine timers & silky 50 Hz LED animations every 20 ms!
                 if let Ok(actions) = controller.handle(BoxEvent::Tick) {
                     dispatch_actions(actions, &ble_ctrl_tx, &mut factory_reset_requested, &node, &peer_addrs);
+                }
+
+                // 4. Pet systemd WATCHDOG=1 directly from the main hardware loop every 10 s (500 ticks)
+                //    so a deadlock in GPIO/SPI/controller triggers automatic systemd recovery!
+                if tick_count % 500 == 0 {
+                    sd_notify::notify_watchdog();
+                }
+
+                // 5. Monitor wlan0 operstate every 15 s (750 ticks) so IdleOfflineAmber reflects Wi-Fi drops
+                if tick_count % 750 == 0 {
+                    let online = is_wlan0_online();
+                    if online != last_wifi_online {
+                        last_wifi_online = online;
+                        println!("  [WIFI] Link state changed -> online={online}");
+                        let _ = controller.handle(BoxEvent::WifiStatusChanged { online });
+                    }
+                }
+
+                // 6. Capped exponential outbox retry for Box <-> Box / direct peers when online
+                if last_wifi_online && Instant::now() >= next_outbox_retry_at {
+                    let pending_count = controller.store().pending_outbox_count().unwrap_or(0);
+                    if pending_count > 0
+                        && let Ok(peers) = controller.store().list_active_peers()
+                    {
+                        let delay = outbox_backoff.next_delay();
+                        next_outbox_retry_at = Instant::now() + delay;
+                        let now_utc = now_utc_secs_fast();
+                        for peer in peers {
+                            let peer_hex = hex::encode(peer.node_id);
+                            let target_addr = peer_addrs
+                                .get(&peer_hex)
+                                .and_then(|json| serde_json::from_str::<iroh::EndpointAddr>(json).ok())
+                                .or_else(|| {
+                                    iroh::EndpointId::from_bytes(&peer.node_id)
+                                        .ok()
+                                        .map(iroh::EndpointAddr::new)
+                                });
+                            if let Some(addr) = target_addr {
+                                let n = Arc::clone(&node);
+                                let pid = peer.node_id;
+                                tokio::spawn(async move {
+                                    let _ = n.flush_outbox(&addr, &pid, now_utc).await;
+                                });
+                            }
+                        }
+                    } else {
+                        outbox_backoff.reset();
+                        next_outbox_retry_at = Instant::now() + Duration::from_secs(15);
+                    }
                 }
 
                 // Track continuous Idle duration (check every 100 ms) so staged OTA restarts only when untouched >= 5 min.

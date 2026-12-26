@@ -41,7 +41,8 @@ final class CoucouNotificationManager: NSObject, UNUserNotificationCenterDelegat
         let content = UNMutableNotificationContent()
         content.title = senderName
         let secs = max(1, durationSeconds)
-        content.body = "Nouveau message vocal • 0:\(String(format: "%02d", secs))"
+        let formatted = "\(secs / 60):\(String(format: "%02d", secs % 60))"
+        content.body = "Nouveau message vocal • \(formatted)"
         content.sound = .default
         content.badge = NSNumber(value: max(0, unreadTotal))
 

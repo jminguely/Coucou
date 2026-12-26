@@ -410,3 +410,168 @@ fn wire_frame_decoder_survives_arbitrary_garbage_without_panic() {
         message: "ok".into(),
     };
 }
+
+/// SEC-10: Full 60-second voice message compresses, seals, and encodes well under MAX_FRAME_BYTES;
+/// low-order non-contributory X25519 keys are rejected in VoiceEnvelope and BLE handshake.
+#[test]
+fn sec10_60s_voice_adpcm_cbor_and_low_order_x25519_rejected() -> Result<()> {
+    let sender = DeviceIdentity::generate();
+    let receiver = DeviceIdentity::generate();
+
+    // Full 60-second 24 kHz voice sample (1_440_000 samples = 2.88 MB raw PCM)
+    let samples = vec![1_234i16; coucou_core::audio::SAMPLE_RATE_HZ as usize * 60];
+    let audio_bytes = coucou_core::audio::encode_audio_pcm_v1(&samples);
+    let payload = VoicePayload {
+        format_version: 1,
+        duration_ms: 60_000,
+        waveform_peaks: vec![128; 32],
+        audio_bytes,
+    };
+    let env = VoiceEnvelope::seal(
+        &sender,
+        receiver.node_id(),
+        receiver.x25519_public_bytes(),
+        Uuid::now_v7(),
+        1_700_000_000,
+        &payload,
+    )?;
+    let wire = coucou_core::protocol::encode_wire_frame(
+        &WireFrame::VoiceEnvelope(env),
+        coucou_core::protocol::MAX_FRAME_BYTES,
+    )?;
+    // Compact CBOR + 16 kHz IMA-ADPCM keeps 60 s well below 550 KiB (vs ~10 MiB before!).
+    assert!(wire.len() < 550_000, "60s wire frame was {} bytes", wire.len());
+    let WireFrame::VoiceEnvelope(decoded_env) =
+        coucou_core::protocol::decode_wire_frame(&wire, coucou_core::protocol::MAX_FRAME_BYTES)?
+    else {
+        return Err(CoucouError::Protocol("expected VoiceEnvelope".into()));
+    };
+    let opened = decoded_env.open(&receiver, &sender.node_id())?;
+    assert_eq!(opened.duration_ms, 60_000);
+
+    // Reject all-zero low-order X25519 recipient public key!
+    let weak_seal = VoiceEnvelope::seal(
+        &sender,
+        receiver.node_id(),
+        [0u8; 32],
+        Uuid::now_v7(),
+        1_700_000_001,
+        &payload,
+    );
+    assert!(weak_seal.is_err());
+
+    // Reject all-zero low-order phone X25519 key in BLE handshake!
+    let mut gate = BleHandshakeGate::new(&receiver);
+    let evil_hello = coucou_core::ble::BleClientHello {
+        protocol_version: coucou_core::ble::BLE_PROTOCOL_VERSION,
+        phone_ephemeral_pk: [0u8; 32],
+        palette_v3: true,
+    };
+    let mut raw_hello = Vec::new();
+    let _ = ciborium::into_writer(&evil_hello, &mut raw_hello);
+    assert!(gate.accept_hello(&raw_hello, "Boîte", false, 5_000).is_err());
+    Ok(())
+}
+
+/// SEC-11: Cross-peer DeliveryAck IDOR is blocked, Admin cannot self-revoke, and device.key is 0600.
+#[tokio::test]
+async fn sec11_cross_peer_ack_idor_admin_self_revoke_and_key_perms() -> Result<()> {
+    let dir_box = TempDir::new()?;
+    let (store_box, box_id) = CoucouStore::open(dir_box.path(), "pi3b-sec11", None)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir_box.path().join("identity/device.key"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "device.key must be 0600, got {mode:o}");
+    }
+
+    let admin = DeviceIdentity::generate();
+    let contact_a = DeviceIdentity::generate();
+    let contact_b = DeviceIdentity::generate();
+    store_box.upsert_peer(
+        &admin.signed_card("Maman", DeviceKind::Phone),
+        PeerRole::Admin,
+        ContactColor::Coquelicot,
+        100,
+    )?;
+    store_box.upsert_peer(
+        &contact_a.signed_card("Mamie", DeviceKind::Phone),
+        PeerRole::Contact,
+        ContactColor::Ciel,
+        100,
+    )?;
+    store_box.upsert_peer(
+        &contact_b.signed_card("Tonton", DeviceKind::Phone),
+        PeerRole::Contact,
+        ContactColor::Prairie,
+        100,
+    )?;
+
+    // Enqueue an outbox message specifically for Contact A
+    let msg_id = Uuid::now_v7();
+    let env = VoiceEnvelope::seal(
+        &box_id,
+        contact_a.node_id(),
+        contact_a.x25519_public_bytes(),
+        msg_id,
+        200,
+        &VoicePayload {
+            format_version: 1,
+            duration_ms: 2_000,
+            waveform_peaks: vec![50],
+            audio_bytes: vec![1, 2, 3],
+        },
+    )?;
+    store_box.enqueue_outbox(&env, &[50])?;
+
+    // Contact B attempting to ACK Contact A's message MUST NOT purge Contact A's outbox!
+    store_box.apply_delivery_ack(msg_id, &contact_b.node_id(), coucou_core::crypto::AckStatus::Received, 205)?;
+    assert_eq!(store_box.pending_outbox_for_peer(&contact_a.node_id())?.len(), 1);
+
+    // Contact A ACKing their own message succeeds and purges it!
+    store_box.apply_delivery_ack(msg_id, &contact_a.node_id(), coucou_core::crypto::AckStatus::Received, 206)?;
+    assert_eq!(store_box.pending_outbox_for_peer(&contact_a.node_id())?.len(), 0);
+
+    // Admin cannot self-revoke over iroh AdminCommand!
+    let box_node = CoucouNode::start(
+        TransportMode::LocalTest,
+        box_id.clone(),
+        "Boîte",
+        DeviceKind::Box,
+        Arc::new(Mutex::new(store_box)),
+    )
+    .await?;
+    let dir_admin = TempDir::new()?;
+    let (store_admin, _) = CoucouStore::open(dir_admin.path(), "admin-sec11", Some(admin.clone()))?;
+    store_admin.upsert_peer(
+        &box_id.signed_card("Boîte", DeviceKind::Box),
+        PeerRole::Admin,
+        ContactColor::Ciel,
+        100,
+    )?;
+    let admin_node = CoucouNode::start(
+        TransportMode::LocalTest,
+        admin.clone(),
+        "Maman",
+        DeviceKind::Phone,
+        Arc::new(Mutex::new(store_admin)),
+    )
+    .await?;
+    let res = admin_node
+        .send_admin_command(
+            &box_node.addr(),
+            AdminCommand::RevokePeer {
+                peer_node_id: admin.node_id(),
+            },
+        )
+        .await?;
+    assert!(matches!(res, coucou_core::protocol::AdminResult::Error(_)));
+
+    admin_node.shutdown().await;
+    box_node.shutdown().await;
+    Ok(())
+}

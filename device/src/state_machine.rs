@@ -163,6 +163,9 @@ pub struct CoucouBoxController<L, A, B, C> {
     live_unread_alert: Option<([u8; 32], ContactColor, Option<ContactColor>)>,
     /// Deferred chime when a reply arrives while recording or playing another message.
     pending_live_chime: bool,
+    /// In-memory cache of `BoxSettings` (avoids 100 SQLite queries/sec on the 50 Hz LED loop!).
+    cached_settings: BoxSettings,
+    last_settings_refresh_ms: u64,
 }
 
 impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, A, B, C> {
@@ -202,6 +205,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             last_unread_check_ms: 0,
             live_unread_alert: None,
             pending_live_chime: false,
+            cached_settings: settings.clone(),
+            last_settings_refresh_ms: boot_ms,
         };
         ctrl.refresh_unread_cache(boot_ms);
         if is_quiet {
@@ -262,11 +267,37 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         &mut self.clock
     }
 
+    /// Forces an immediate refresh of cached `BoxSettings` (e.g., right after `AdminCommand::SetSettings`).
+    pub fn invalidate_settings_cache(&mut self) {
+        if let Ok(s) = self.store.get_settings() {
+            self.cached_settings = s;
+            self.last_settings_refresh_ms = self.clock.now_ms();
+        }
+        self.refresh_idle_leds();
+    }
+
+    fn settings_snapshot(&mut self, now_ms: u64) -> BoxSettings {
+        if now_ms.saturating_sub(self.last_settings_refresh_ms) >= 2_000 {
+            if let Ok(s) = self.store.get_settings() {
+                self.cached_settings = s;
+            }
+            self.last_settings_refresh_ms = now_ms;
+        }
+        self.cached_settings.clone()
+    }
+
+    fn abort_active_recording_if_any(&mut self) {
+        if matches!(self.state, BoxState::Recording { .. }) {
+            let _ = self.audio.stop_recording();
+            self.audio.set_amp_shutdown(false);
+        }
+    }
+
     /// Processes a single event and returns any resulting side effects.
     pub fn handle(&mut self, event: BoxEvent) -> coucou_core::Result<Vec<BoxAction>> {
         let mut actions = Vec::new();
         let now = self.clock.now_ms();
-        let settings = self.store.get_settings().unwrap_or_default();
+        let settings = self.settings_snapshot(now);
         let brightness = self.effective_led_brightness(&settings);
         let is_quiet = settings.is_quiet_at(self.clock.local_minutes_since_midnight());
 
@@ -692,6 +723,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     if held_ms >= FACTORY_RESET_HOLD_MS
                         && !matches!(self.state, BoxState::FactoryResetConfirm { .. })
                     {
+                        self.abort_active_recording_if_any();
                         self.ble.stop_advertising();
                         self.audio.stop_playback();
                         self.color_preview = None;
@@ -721,6 +753,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         );
                         return Ok(actions);
                     } else if held_ms >= BLE_COMBO_HOLD_MS && !self.ble_triggered_in_combo {
+                        self.abort_active_recording_if_any();
                         self.ble_triggered_in_combo = true;
                         self.color_preview = None;
                         self.audio.stop_playback();
@@ -1184,6 +1217,16 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             return Ok(None);
         }
 
+        // Never send a silent/fake message if the microphone is unplugged or failed capture!
+        if pcm.is_empty() {
+            self.soft_feedback_started_at_ms = Some(now_ms);
+            self.leds
+                .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
+            self.audio
+                .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+            return Ok(None);
+        }
+
         let Some(peer) = self.store.get_peer(&target_peer_id)? else {
             self.state = BoxState::Idle;
             self.refresh_idle_leds();
@@ -1373,7 +1416,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         {
             return;
         }
-        let settings = self.store.get_settings().unwrap_or_default();
+        let settings = self.cached_settings.clone();
         // Nighttime quiet hours: completely pitch-dark in Idle so the child sleeps undisturbed!
         if settings.is_quiet_at(self.clock.local_minutes_since_midnight()) {
             self.leds.show(LedPattern::IdleSleep, 0);
@@ -1781,7 +1824,13 @@ mod tests {
         let played = ctrl.handle(BoxEvent::GreenPressed)?;
         assert_eq!(played.len(), 1);
         ctrl.handle(BoxEvent::GreenReleased)?;
-        let expected_combined_len = label_pcm.len() + 6_000 + msg_pcm.len();
+        let label_decoded_len = decode_audio_pcm_v1(&encode_audio_pcm_v1(&label_pcm))
+            .unwrap_or_default()
+            .len();
+        let msg_decoded_len = decode_audio_pcm_v1(&encode_audio_pcm_v1(&msg_pcm))
+            .unwrap_or_default()
+            .len();
+        let expected_combined_len = label_decoded_len + 6_000 + msg_decoded_len;
         assert_eq!(
             ctrl.audio().calls.last(),
             Some(&AudioCall::PlayVoice(expected_combined_len))
@@ -1792,13 +1841,13 @@ mod tests {
         })?;
         assert_eq!(
             ctrl.audio().calls.last(),
-            Some(&AudioCall::PlayVoice(label_pcm.len()))
+            Some(&AudioCall::PlayVoice(label_decoded_len))
         );
         let played_with_card = ctrl.handle(BoxEvent::GreenPressed)?;
         assert_eq!(played_with_card.len(), 1);
         assert_eq!(
             ctrl.audio().calls.last(),
-            Some(&AudioCall::PlayVoice(msg_pcm.len()))
+            Some(&AudioCall::PlayVoice(msg_decoded_len))
         );
         Ok(())
     }

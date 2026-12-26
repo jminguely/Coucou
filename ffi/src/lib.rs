@@ -1308,10 +1308,12 @@ fn dispatch_sim_http(
                     "created_at_utc": env.created_at_utc,
                     "pcm_i16_b64": pcm_b64,
                 }));
-                let _ = guard
-                    .controller
-                    .store()
-                    .apply_delivery_ack(env.msg_id, AckStatus::Received, now);
+                let _ = guard.controller.store().apply_delivery_ack(
+                    env.msg_id,
+                    &env.recipient_id,
+                    AckStatus::Received,
+                    now,
+                );
             }
             if !items.is_empty() {
                 guard.push_log(format!(
@@ -1560,10 +1562,25 @@ impl CoucouCompanionClient {
         display_name: String,
         local_only: bool,
     ) -> Result<Arc<Self>, FfiError> {
+        Self::new_with_secret(data_dir, display_name, "apple-companion".into(), local_only)
+    }
+
+    #[uniffi::constructor]
+    pub fn new_with_secret(
+        data_dir: String,
+        display_name: String,
+        hardware_secret: String,
+        local_only: bool,
+    ) -> Result<Arc<Self>, FfiError> {
         let rt = Runtime::new().map_err(|e| FfiError::Internal {
             message: format!("tokio runtime init: {e}"),
         })?;
-        let (store, identity) = CoucouStore::open(&data_dir, "apple-companion", None)?;
+        let effective_secret = if hardware_secret.trim().is_empty() {
+            "apple-companion"
+        } else {
+            hardware_secret.as_str()
+        };
+        let (store, identity) = CoucouStore::open(&data_dir, effective_secret, None)?;
         let store = Arc::new(Mutex::new(store));
         let mode = if local_only {
             TransportMode::LocalTest

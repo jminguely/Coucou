@@ -122,8 +122,14 @@ impl Default for BoxSettings {
 }
 
 impl BoxSettings {
-    /// Clamps power- and safety-sensitive values (LED brightness ≤ 40%, volume ≤ 100%).
+    /// Clamps power- and safety-sensitive values (LED brightness ≤ 40%, volume ≤ 100%, name ≤ 64 chars).
     pub fn sanitized(mut self) -> Self {
+        let trimmed: String = self.box_name.trim().chars().take(64).collect();
+        self.box_name = if trimmed.is_empty() {
+            "Ma boîte Coucou".into()
+        } else {
+            trimmed
+        };
         self.max_volume_pct = self.max_volume_pct.min(100);
         self.active_led_pct = self.active_led_pct.clamp(5, 40);
         self.quiet_led_pct = self.quiet_led_pct.min(15);
@@ -223,6 +229,7 @@ pub enum AdminCommand {
         color: ContactColor,
         #[serde(default)]
         secondary_color: Option<ContactColor>,
+        #[serde(default, with = "serde_bytes")]
         spoken_label_audio: Option<Vec<u8>>,
     },
     RevokePeer {
@@ -325,6 +332,7 @@ pub enum AdminResult {
         message: String,
     },
     SpokenLabel {
+        #[serde(default, with = "serde_bytes")]
         audio_bytes: Option<Vec<u8>>,
     },
     Error(String),
@@ -396,10 +404,12 @@ pub fn decode_wire_frame(bytes: &[u8], max_bytes: usize) -> Result<WireFrame> {
         )));
     }
     let body = &bytes[4..];
-    if body.len() < len {
-        return Err(CoucouError::Protocol("truncated frame body".into()));
+    if body.len() != len {
+        return Err(CoucouError::Protocol(
+            "frame length mismatch (truncated or trailing bytes)".into(),
+        ));
     }
-    ciborium::from_reader(&body[..len])
+    ciborium::from_reader(body)
         .map_err(|e| CoucouError::Protocol(format!("cbor decode frame: {e}")))
 }
 

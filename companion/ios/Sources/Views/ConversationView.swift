@@ -228,7 +228,7 @@ struct ConversationView: View {
                             Circle()
                                 .fill(CoucouTheme.talkRedFill)
                                 .frame(width: 8, height: 8)
-                            Text("0:\(String(format: "%02d", recordingSeconds)) • Glissez pour annuler")
+                            Text("\(recordingSeconds / 60):\(String(format: "%02d", recordingSeconds % 60)) • Glissez pour annuler")
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(CoucouTheme.talkRedGlyph)
                         }
@@ -238,7 +238,7 @@ struct ConversationView: View {
                         Circle()
                             .fill(CoucouTheme.talkRedFill)
                             .frame(width: 8, height: 8)
-                        Text("Enregistrement • 0:\(String(format: "%02d", recordingSeconds)) / 1:00")
+                        Text("Enregistrement • \(recordingSeconds / 60):\(String(format: "%02d", recordingSeconds % 60)) / 1:00")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
                             .foregroundStyle(CoucouTheme.talkRedGlyph)
                     }
@@ -301,6 +301,7 @@ struct ConversationView: View {
                             handleButtonTouchEnded(translation: value.translation, contactID: id)
                         }
                 )
+                .accessibilityAddTraits(.isButton)
                 .accessibilityLabel(
                     recordMode == .handsFree
                     ? "Arrêter et envoyer le message vocal"
@@ -386,6 +387,11 @@ struct ConversationView: View {
             let started = await IOSVoiceAudioEngine.shared.startRecording()
             if !started {
                 cancelRecording(silent: true)
+                return
+            }
+            if recordMode == .idle {
+                // User already cancelled/released while permission prompt was shown -> avoid hot-mic leak.
+                _ = IOSVoiceAudioEngine.shared.stopRecording()
             }
         }
 
@@ -409,6 +415,10 @@ struct ConversationView: View {
         recordMode = .idle
         recordingSeconds = 0
         dragOffset = .zero
+        guard !capturedPcm.isEmpty else {
+            triggerHaptic(.warning)
+            return
+        }
         triggerHaptic(.success)
         store.sendVoiceMessage(to: contactID, durationSeconds: secs, pcmSamples: capturedPcm)
     }
@@ -444,7 +454,10 @@ struct ConversationView: View {
     }
 
     private func startPlayback(of message: VoiceMessageItem, contactID: UUID) {
-        guard !message.pcmSamples.isEmpty else {
+        let samples = message.pcmSamples.isEmpty
+            ? store.loadPcmForPlayback(message: message)
+            : message.pcmSamples
+        guard !samples.isEmpty else {
             advanceQueueIfNeeded(contactID: contactID)
             return
         }
@@ -452,7 +465,7 @@ struct ConversationView: View {
         playbackProgress = 0.02
         store.markPlayed(contactID: contactID, messageID: message.id)
         IOSVoiceAudioEngine.shared.play(
-            pcm: message.pcmSamples,
+            pcm: samples,
             onProgress: { frac in
                 if playingMessageID == message.id {
                     playbackProgress = frac

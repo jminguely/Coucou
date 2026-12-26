@@ -100,15 +100,18 @@ pub fn stage_verified_ota(
         .map_err(|e| CoucouError::Storage(format!("serialize ota_state: {e}")))?;
     write_file_atomic(&state_path, &state_json)?;
 
-    // Atomically swap `app_dir/current -> next_slot` so systemd ExecStart boots the new binary.
+    // Atomically swap `app_dir/current -> next_slot` with unique temp link + parent dir fsync.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let tmp_link = app_dir.join(".current.tmp");
+        let tmp_link = app_dir.join(format!(".current.{}.tmp", uuid::Uuid::now_v7()));
         let final_link = app_dir.join("current");
         let _ = fs::remove_file(&tmp_link);
         symlink(next_slot.dir_name(), &tmp_link)?;
         fs::rename(&tmp_link, &final_link)?;
+        if let Ok(dir_file) = fs::File::open(app_dir) {
+            let _ = dir_file.sync_all();
+        }
     }
 
     Ok(next_slot)
@@ -270,11 +273,11 @@ async fn check_and_stage_once(
         return Ok(None);
     }
 
-    if !manifest.download_url.starts_with("https://") {
-        return Err(CoucouError::Ota("OTA download_url must use HTTPS".into()));
-    }
+    // CRITICAL: Verify manifest Ed25519 signature, HTTPS URL, arch, and SemVer BEFORE
+    // downloading any binary bytes into RAM (protects MemoryMax=256M against forged/OOM payloads!).
+    manifest.verify_manifest_signature(pinned_pk, current_ver, PI3B_TARGET_ARCH)?;
 
-    let bin_resp = client
+    let mut bin_resp = client
         .get(&manifest.download_url)
         .send()
         .await
@@ -290,10 +293,17 @@ async fn check_and_stage_once(
     {
         return Err(CoucouError::Ota("remote binary exceeds 64 MiB cap".into()));
     }
-    let bytes = bin_resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = bin_resp
+        .chunk()
         .await
-        .map_err(|e| CoucouError::Ota(format!("binary read failed: {e}")))?;
+        .map_err(|e| CoucouError::Ota(format!("binary stream read failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_OTA_BINARY_BYTES {
+            return Err(CoucouError::Ota("remote binary exceeds 64 MiB cap".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     let slot = stage_verified_ota(app_dir, pinned_pk, current_ver, &manifest, &bytes)?;
     Ok(Some((manifest.version, slot)))

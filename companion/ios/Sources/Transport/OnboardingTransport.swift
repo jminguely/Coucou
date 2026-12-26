@@ -64,7 +64,9 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
     private var txChar: CBCharacteristic?
 
     private var connectContinuation: CheckedContinuation<Void, Error>?
+    private var connectToken: UUID?
     private var responseContinuation: CheckedContinuation<Data, Error>?
+    private var responseToken: UUID?
     private var rxBuffer = Data()
 
     public override init() {
@@ -110,6 +112,8 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
                 }
                 self.isScanning = false
                 mgr.stopScan()
+                let token = UUID()
+                self.connectToken = token
                 self.connectContinuation = cont
                 self.rxBuffer.removeAll()
                 self.rxChar = nil
@@ -119,8 +123,9 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
                 mgr.connect(target, options: nil)
 
                 self.queue.asyncAfter(deadline: .now() + 15) {
-                    if let pending = self.connectContinuation {
+                    if self.connectToken == token, let pending = self.connectContinuation {
                         self.connectContinuation = nil
+                        self.connectToken = nil
                         mgr.cancelPeripheralConnection(target)
                         pending.resume(throwing: OnboardingTransportError.timeout)
                     }
@@ -140,6 +145,8 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
                     return
                 }
                 self.rxBuffer.removeAll()
+                let token = UUID()
+                self.responseToken = token
                 self.responseContinuation = cont
 
                 let len = UInt16(data.count)
@@ -158,8 +165,9 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
                 }
 
                 self.queue.asyncAfter(deadline: .now() + 35) {
-                    if let pending = self.responseContinuation {
+                    if self.responseToken == token, let pending = self.responseContinuation {
                         self.responseContinuation = nil
+                        self.responseToken = nil
                         pending.resume(throwing: OnboardingTransportError.timeout)
                     }
                 }
@@ -180,6 +188,8 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
                 self.peripheral = nil
                 self.rxChar = nil
                 self.txChar = nil
+                self.connectToken = nil
+                self.responseToken = nil
                 if let pending = self.connectContinuation {
                     self.connectContinuation = nil
                     pending.resume(throwing: OnboardingTransportError.notConnected)
@@ -212,6 +222,8 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
             failAll(OnboardingTransportError.bluetoothPoweredOff)
         case .unauthorized:
             failAll(OnboardingTransportError.bluetoothUnauthorized)
+        case .unsupported:
+            failAll(OnboardingTransportError.bluetoothPoweredOff)
         default:
             break
         }
@@ -221,8 +233,14 @@ public final class CoreBluetoothOnboardingTransport: NSObject, @unchecked Sendab
         if let errCb = onDiscoveryError {
             errCb(error)
         }
+        connectToken = nil
         if let cont = connectContinuation {
             connectContinuation = nil
+            cont.resume(throwing: error)
+        }
+        responseToken = nil
+        if let cont = responseContinuation {
+            responseContinuation = nil
             cont.resume(throwing: error)
         }
     }
@@ -275,6 +293,18 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         failAll(error ?? OnboardingTransportError.notConnected)
     }
 
+    public func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        if self.peripheral?.identifier == peripheral.identifier {
+            self.rxChar = nil
+            self.txChar = nil
+            failAll(error ?? OnboardingTransportError.notConnected)
+        }
+    }
+
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
             failAll(error)
@@ -321,6 +351,7 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         }
         if characteristic.isNotifying, rxChar != nil, let cont = connectContinuation {
             connectContinuation = nil
+            connectToken = nil
             cont.resume()
         }
     }
@@ -332,6 +363,7 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
     ) {
         guard characteristic.uuid == CoucouBleUUIDs.txNotify else { return }
         if let error {
+            responseToken = nil
             if let cont = responseContinuation {
                 responseContinuation = nil
                 cont.resume(throwing: error)
@@ -342,9 +374,11 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
         rxBuffer.append(chunk)
 
         guard rxBuffer.count >= 2 else { return }
-        let expectedLen = (Int(rxBuffer[0]) << 8) | Int(rxBuffer[1])
+        let start = rxBuffer.startIndex
+        let expectedLen = (Int(rxBuffer[start]) << 8) | Int(rxBuffer[rxBuffer.index(after: start)])
         guard expectedLen > 0, expectedLen <= 4096 else {
             rxBuffer.removeAll()
+            responseToken = nil
             if let cont = responseContinuation {
                 responseContinuation = nil
                 cont.resume(throwing: OnboardingTransportError.invalidFrame)
@@ -352,8 +386,12 @@ extension CoreBluetoothOnboardingTransport: CBCentralManagerDelegate, CBPeripher
             return
         }
         guard rxBuffer.count >= 2 + expectedLen else { return }
-        let payload = rxBuffer.subdata(in: 2..<(2 + expectedLen))
-        rxBuffer.removeFirst(2 + expectedLen)
+        let payloadStart = rxBuffer.index(start, offsetBy: 2)
+        let payloadEnd = rxBuffer.index(payloadStart, offsetBy: expectedLen)
+        let payload = Data(rxBuffer[payloadStart..<payloadEnd])
+        // Always rebase remaining bytes so `rxBuffer.startIndex` remains 0.
+        rxBuffer = Data(rxBuffer[payloadEnd...])
+        responseToken = nil
         if let cont = responseContinuation {
             responseContinuation = nil
             cont.resume(returning: payload)

@@ -1,9 +1,10 @@
 //! Ed25519-signed A/B OTA manifest verification and rollback state tracking.
 
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::{CoucouError, Result, crypto::parse_ed25519_sig};
 
@@ -43,35 +44,14 @@ impl OtaManifest {
         }
     }
 
-    /// Strictly verifies:
-    /// 1. Ed25519 signature against the pinned maintainer public key.
-    /// 2. Target architecture matches.
-    /// 3. `SemVer(manifest.version) > SemVer(current_version)` (anti-downgrade).
-    /// 4. Downloaded binary matches `sha256_hex`.
-    pub fn verify_candidate(
+    /// Verifies manifest Ed25519 signature, HTTPS download URL, target arch, and strict SemVer
+    /// anti-downgrade BEFORE downloading any candidate binary bytes over the network.
+    pub fn verify_manifest_signature(
         &self,
         pinned_maintainer_pk: &[u8; 32],
         current_version: &str,
         expected_arch: &str,
-        candidate_binary: &[u8],
     ) -> Result<Version> {
-        if self.target_arch != expected_arch {
-            return Err(CoucouError::Ota(format!(
-                "architecture mismatch: expected {expected_arch}, got {}",
-                self.target_arch
-            )));
-        }
-
-        let current = Version::parse(current_version)
-            .map_err(|e| CoucouError::Ota(format!("invalid current version: {e}")))?;
-        let candidate = Version::parse(&self.version)
-            .map_err(|e| CoucouError::Ota(format!("invalid candidate version: {e}")))?;
-        if candidate <= current {
-            return Err(CoucouError::Ota(format!(
-                "downgrade or same-version rejected: candidate {candidate} <= current {current}"
-            )));
-        }
-
         let vk = VerifyingKey::from_bytes(pinned_maintainer_pk)
             .map_err(|e| CoucouError::Ota(format!("invalid maintainer pk: {e}")))?;
         let raw_sig = hex::decode(&self.ed25519_sig_hex)
@@ -83,11 +63,52 @@ impl OtaManifest {
             &self.download_url,
             &self.sha256_hex,
         );
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| CoucouError::Ota("invalid OTA Ed25519 signature".into()))?;
 
-        let actual_sha = hex::encode(Sha256::digest(candidate_binary));
-        if actual_sha != self.sha256_hex.to_ascii_lowercase() {
+        if self.target_arch != expected_arch {
+            return Err(CoucouError::Ota(format!(
+                "architecture mismatch: expected {expected_arch}, got {}",
+                self.target_arch
+            )));
+        }
+        if !self.download_url.starts_with("https://") {
+            return Err(CoucouError::Ota(
+                "OTA download_url must use https://".into(),
+            ));
+        }
+
+        let current = Version::parse(current_version)
+            .map_err(|e| CoucouError::Ota(format!("invalid current version: {e}")))?;
+        let candidate = Version::parse(&self.version)
+            .map_err(|e| CoucouError::Ota(format!("invalid candidate version: {e}")))?;
+        if candidate <= current {
+            return Err(CoucouError::Ota(format!(
+                "downgrade or same-version rejected: candidate {candidate} <= current {current}"
+            )));
+        }
+        Ok(candidate)
+    }
+
+    /// Strictly verifies:
+    /// 1. Ed25519 signature against the pinned maintainer public key.
+    /// 2. Target architecture & `https://` download URL.
+    /// 3. `SemVer(manifest.version) > SemVer(current_version)` (anti-downgrade).
+    /// 4. Downloaded binary matches `sha256_hex` in constant time.
+    pub fn verify_candidate(
+        &self,
+        pinned_maintainer_pk: &[u8; 32],
+        current_version: &str,
+        expected_arch: &str,
+        candidate_binary: &[u8],
+    ) -> Result<Version> {
+        let candidate =
+            self.verify_manifest_signature(pinned_maintainer_pk, current_version, expected_arch)?;
+
+        let expected_sha = hex::decode(&self.sha256_hex)
+            .map_err(|e| CoucouError::Ota(format!("invalid sha256 hex: {e}")))?;
+        let actual_sha = Sha256::digest(candidate_binary);
+        if expected_sha.len() != 32 || !bool::from(actual_sha.as_slice().ct_eq(&expected_sha)) {
             return Err(CoucouError::Ota("binary SHA-256 mismatch".into()));
         }
 
@@ -149,12 +170,12 @@ impl OtaState {
         if self.active_slot == self.confirmed_slot {
             return false;
         }
-        self.pending_boot_attempts = self.pending_boot_attempts.saturating_add(1);
-        if self.pending_boot_attempts > max_attempts {
+        if max_attempts == u8::MAX || self.pending_boot_attempts >= max_attempts {
             self.active_slot = self.confirmed_slot;
             self.pending_boot_attempts = 0;
             return true;
         }
+        self.pending_boot_attempts = self.pending_boot_attempts.saturating_add(1);
         false
     }
 

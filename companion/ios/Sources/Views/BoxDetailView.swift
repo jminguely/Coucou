@@ -552,7 +552,13 @@ struct BoxDetailView: View {
                     ConnectRemoteBoxSheet(store: store, boxID: boxID, boxName: box.name)
                 }
                 .sheet(isPresented: $showWifiSheet) {
-                    ChangeWifiSheet(boxName: box.name)
+                    BoxSetupWizardView(
+                        store: store,
+                        ownerName: store.userFirstName.isEmpty ? "Parent" : store.userFirstName
+                    )
+                    .onDisappear {
+                        Task { await store.refreshRealBoxState(boxID: boxID) }
+                    }
                 }
             } else {
                 CoucouTheme.canvas.ignoresSafeArea()
@@ -1130,20 +1136,48 @@ private struct ContactEditorSheet: View {
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
             }
+            .onDisappear {
+                if isRecordingLabel {
+                    _ = IOSVoiceAudioEngine.shared.stopRecording()
+                    isRecordingLabel = false
+                }
+            }
         }
     }
 
     @State private var shouldStopOnNextTap = false
+    @State private var spokenRecordLimitTask: Task<Void, Never>?
 
     private func startSpokenRecording() {
         errorMessage = nil
         statusBanner = nil
         shouldStopOnNextTap = false
         isRecordingLabel = true
-        Task { _ = await IOSVoiceAudioEngine.shared.startRecording() }
+        spokenRecordLimitTask?.cancel()
+        Task {
+            let started = await IOSVoiceAudioEngine.shared.startRecording()
+            if !started {
+                isRecordingLabel = false
+                errorMessage = "Accès au micro refusé. Activez le micro dans Réglages > Coucou."
+                return
+            }
+            if !isRecordingLabel {
+                // User already released or dismissed while mic permission dialog was up.
+                _ = IOSVoiceAudioEngine.shared.stopRecording()
+                return
+            }
+            spokenRecordLimitTask = Task {
+                try? await Task.sleep(for: .seconds(10))
+                if !Task.isCancelled && isRecordingLabel {
+                    stopSpokenRecording()
+                }
+            }
+        }
     }
 
     private func stopSpokenRecording() {
+        spokenRecordLimitTask?.cancel()
+        spokenRecordLimitTask = nil
         isRecordingLabel = false
         shouldStopOnNextTap = false
         let pcm = IOSVoiceAudioEngine.shared.stopRecording()
@@ -1724,46 +1758,6 @@ private struct ConnectRemoteBoxSheet: View {
             dismiss()
         } catch {
             errorMessage = error.coucouFriendlyMessage
-        }
-    }
-}
-
-private struct ChangeWifiSheet: View {
-    let boxName: String
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Changer le Wi-Fi de \(boxName)")
-                    .font(.title2.bold())
-                    .fontDesign(.rounded)
-
-                LiveLedRingPreview(
-                    ringColor: CoucouTheme.bleBlue,
-                    centerSymbol: "hand.tap.fill",
-                    caption: "Maintenez Rouge + Vert ensemble 5 secondes jusqu’à l’anneau bleu."
-                )
-
-                Text("Astuce : le Raspberry Pi 3B utilise le Wi-Fi 2,4 GHz. Si votre box sépare les deux bandes, choisissez le réseau 2,4 GHz.")
-                    .font(.footnote)
-                    .foregroundStyle(CoucouTheme.inkSecondary)
-
-                Spacer()
-
-                Button("L’anneau est bleu — Continuer") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(CoucouTheme.bleBlue)
-                    .controlSize(.large)
-                    .frame(maxWidth: .infinity)
-            }
-            .padding(24)
-            .background(CoucouTheme.canvas.ignoresSafeArea())
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Fermer") { dismiss() }
-                }
-            }
         }
     }
 }

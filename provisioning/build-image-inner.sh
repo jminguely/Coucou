@@ -126,18 +126,19 @@ STAMP="/data/.coucou-firstboot-done"
 
 DATA_DEV="$(findmnt -n -o SOURCE /data || true)"
 if [[ "$DATA_DEV" == /dev/mmcblk0p3 ]]; then
-    parted -s /dev/mmcblk0 resizepart 3 100% || true
+    parted -s /dev/mmcblk0 resizepart 3 100%
     partprobe /dev/mmcblk0 || true
-    resize2fs /dev/mmcblk0p3 || true
+    resize2fs /dev/mmcblk0p3
 fi
 touch "$STAMP"
 sync
 
 if [[ -f /etc/coucou-enable-overlayfs ]]; then
-    rm -f /etc/coucou-enable-overlayfs
-    raspi-config nonint do_overlayfs 0 || true
-    sync
-    reboot
+    if raspi-config nonint do_overlayfs 0; then
+        rm -f /etc/coucou-enable-overlayfs
+        sync
+        reboot
+    fi
 fi
 FIRSTBOOT
 chmod 0755 /usr/local/sbin/coucou-firstboot.sh
@@ -171,9 +172,9 @@ chown root:root /data/wifi/system-connections
 chmod 0700 /data/identity /data/wifi/system-connections
 '
 
-# Strip RPi OS default rootfs `resize` (we expand p3 /data instead) & set default Wi-Fi regulatory domain
+# Strip RPi OS default rootfs resize/firstboot hooks (we expand p3 /data instead) & set Wi-Fi regdom
 if [[ -f "$MNT/boot/firmware/cmdline.txt" ]]; then
-    sed -i -E 's/[[:space:]]+resize([[:space:]]|$)/\1/g' "$MNT/boot/firmware/cmdline.txt"
+    sed -i -E 's/[[:space:]]+resize([[:space:]]|$)/\1/g; s/[[:space:]]+init=\/usr\/lib\/raspberrypi-sys-mods\/firstboot([[:space:]]|$)/\1/g' "$MNT/boot/firmware/cmdline.txt"
     if ! grep -q "cfg80211.ieee80211_regdom=" "$MNT/boot/firmware/cmdline.txt"; then
         sed -i 's/$/ cfg80211.ieee80211_regdom=CH/' "$MNT/boot/firmware/cmdline.txt"
     fi

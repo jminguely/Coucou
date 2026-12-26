@@ -48,6 +48,11 @@ bash "$REPO_ROOT/scripts/build-pi3b.sh"
 BIN_PATH="$REPO_ROOT/dist/pi3b/coucou-device"
 MANIFEST_PATH="$REPO_ROOT/dist/pi3b/manifest.json"
 PUBKEY="$(cargo run --quiet --manifest-path "$REPO_ROOT/Cargo.toml" -p coucou-device --bin coucou-ota-tool -- pubkey "$KEY_PATH")"
+PINNED_PK="$(sed -nE 's/^pub const PINNED_MAINTAINER_PK_HEX: &str = "([0-9a-fA-F]{64})";/\1/p' "$REPO_ROOT/device/src/ota_updater.rs" | head -n1)"
+if [[ -n "$PINNED_PK" && "$PUBKEY" != "$PINNED_PK" ]]; then
+    echo "ERROR: Signing key pubkey ($PUBKEY) does NOT match PINNED_MAINTAINER_PK_HEX ($PINNED_PK) in device/src/ota_updater.rs!" >&2
+    exit 1
+fi
 
 echo "==> 3. Signing manifest.json with Ed25519 key ($KEY_PATH)..."
 cargo run --quiet --manifest-path "$REPO_ROOT/Cargo.toml" -p coucou-device --bin coucou-ota-tool -- \

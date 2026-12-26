@@ -143,47 +143,70 @@ pub fn connect_wifi_linux(ssid: &str, passphrase: &str) -> Result<(), String> {
 
     let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).output();
 
-    // Cleanly replace any prior `coucou-wifi` profile with explicit `wpa-psk` + `autoconnect yes`
+    // Stage into a temporary profile `coucou-wifi-next` so a password typo NEVER destroys
+    // a previously working `coucou-wifi` profile!
     let _ = Command::new("nmcli")
-        .args(["connection", "delete", "coucou-wifi"])
+        .args(["connection", "delete", "coucou-wifi-next"])
         .output();
 
-    let add = Command::new("nmcli")
-        .args([
-            "connection",
-            "add",
-            "type",
-            "wifi",
-            "ifname",
-            "wlan0",
-            "con-name",
-            "coucou-wifi",
-            "autoconnect",
-            "yes",
-            "ssid",
-            ssid,
+    let mut args = vec![
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "ifname",
+        "wlan0",
+        "con-name",
+        "coucou-wifi-next",
+        "autoconnect",
+        "yes",
+        "ssid",
+        ssid,
+    ];
+    if !passphrase.is_empty() {
+        args.extend_from_slice(&[
             "wifi-sec.key-mgmt",
             "wpa-psk",
             "wifi-sec.psk",
             passphrase,
-        ])
+        ]);
+    }
+
+    let add = Command::new("nmcli")
+        .args(&args)
         .output()
         .map_err(|_| "Service Wi-Fi indisponible sur la boîte.".to_string())?;
     if !add.status.success() {
         let add_err = String::from_utf8_lossy(&add.stderr).trim().to_string();
         eprintln!("  [WIFI] nmcli connection add stderr: {add_err}");
+        let _ = Command::new("nmcli")
+            .args(["connection", "delete", "coucou-wifi-next"])
+            .output();
         return Err(humanize_nmcli_error(&add_err));
     }
 
     let up = Command::new("nmcli")
-        .args(["-w", "20", "connection", "up", "coucou-wifi"])
+        .args(["-w", "20", "connection", "up", "coucou-wifi-next"])
         .output()
         .map_err(|_| "Service Wi-Fi indisponible sur la boîte.".to_string())?;
     if up.status.success() {
+        let _ = Command::new("nmcli")
+            .args(["connection", "delete", "coucou-wifi"])
+            .output();
+        let _ = Command::new("nmcli")
+            .args(["connection", "modify", "coucou-wifi-next", "connection.id", "coucou-wifi"])
+            .output();
         Ok(())
     } else {
         let up_err = String::from_utf8_lossy(&up.stderr).trim().to_string();
         eprintln!("  [WIFI] nmcli connection up stderr: {up_err}");
+        let _ = Command::new("nmcli")
+            .args(["connection", "delete", "coucou-wifi-next"])
+            .output();
+        // Best-effort restore of the previous working Wi-Fi profile if present.
+        let _ = Command::new("nmcli")
+            .args(["-w", "10", "connection", "up", "coucou-wifi"])
+            .output();
         Err(humanize_nmcli_error(&up_err))
     }
 }

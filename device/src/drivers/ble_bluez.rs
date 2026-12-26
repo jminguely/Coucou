@@ -84,7 +84,7 @@ pub enum BleControlCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BleConfirmState {
     None,
-    Pending { expires_at_utc: i64 },
+    Pending { deadline: std::time::Instant },
     Accepted,
     Rejected { reason: String },
 }
@@ -141,7 +141,8 @@ impl BleSessionState {
                     );
                     self.session = Some(sess);
                     self.confirm_state = BleConfirmState::Pending {
-                        expires_at_utc: now + BLE_CONFIRM_TIMEOUT_SECS,
+                        deadline: std::time::Instant::now()
+                            + Duration::from_secs(BLE_CONFIRM_TIMEOUT_SECS as u64),
                     };
                     let _ = self.event_tx.send(BlePeripheralEvent::PairingRequested {
                         left: sas.left,
@@ -183,8 +184,8 @@ impl BleSessionState {
                         sess.mark_confirmed();
                         BleResponse::ConfirmationAccepted
                     }
-                    BleConfirmState::Pending { expires_at_utc } => {
-                        if now > *expires_at_utc {
+                    BleConfirmState::Pending { deadline } => {
+                        if std::time::Instant::now() > *deadline {
                             self.gate.record_failure(now);
                             self.confirm_state = BleConfirmState::Rejected {
                                 reason: "Temps écoulé (30 s) — appuyez sur le bouton Vert de la boîte.".into(),

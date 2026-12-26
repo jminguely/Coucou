@@ -2,7 +2,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{CoucouError, Result};
 
@@ -83,8 +83,8 @@ impl DeviceIdentity {
     }
 
     /// Serializes raw secret key bytes for secure local storage (Keychain / chmod 0600 file).
-    pub fn to_raw_bytes(&self) -> [u8; 64] {
-        let mut out = [0u8; 64];
+    pub fn to_raw_bytes(&self) -> Zeroizing<[u8; 64]> {
+        let mut out = Zeroizing::new([0u8; 64]);
         out[0..32].copy_from_slice(&self.ed25519_seed);
         out[32..64].copy_from_slice(&self.x25519_secret);
         out
@@ -154,7 +154,7 @@ impl PeerIdentityCard {
             &self.display_name,
             self.device_kind,
         );
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| CoucouError::Crypto("invalid identity card signature".into()))
     }
 }
@@ -183,7 +183,9 @@ fn identity_card_digest(
 pub struct VoicePayload {
     pub format_version: u8,
     pub duration_ms: u32,
+    #[serde(with = "serde_bytes")]
     pub waveform_peaks: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub audio_bytes: Vec<u8>,
 }
 
@@ -200,7 +202,9 @@ pub struct VoiceEnvelope {
     pub duration_ms: u32,
     pub ephemeral_x25519_pk: [u8; 32],
     pub nonce: [u8; 24],
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -221,7 +225,12 @@ impl VoiceEnvelope {
         let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
 
         let shared = eph_sk.diffie_hellman(&X25519PublicKey::from(recipient_x25519_pk));
-        let aead_key = derive_key(shared.as_bytes(), msg_id.as_bytes(), DOMAIN_VOICE_ENVELOPE)?;
+        if !shared.was_contributory() {
+            return Err(CoucouError::Crypto(
+                "non-contributory recipient X25519 public key".into(),
+            ));
+        }
+        let mut aead_key = derive_key(shared.as_bytes(), msg_id.as_bytes(), DOMAIN_VOICE_ENVELOPE)?;
 
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
@@ -233,6 +242,7 @@ impl VoiceEnvelope {
         let sender_id = sender.node_id();
         let aad = voice_aad(&msg_id, &sender_id, &recipient_node_id, created_at_utc, payload.duration_ms);
         let cipher = XChaCha20Poly1305::new((&aead_key).into());
+        aead_key.zeroize();
         let ciphertext = cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -288,7 +298,12 @@ impl VoiceEnvelope {
         let shared = recipient
             .x25519_static_secret()
             .diffie_hellman(&X25519PublicKey::from(self.ephemeral_x25519_pk));
-        let aead_key = derive_key(shared.as_bytes(), self.msg_id.as_bytes(), DOMAIN_VOICE_ENVELOPE)?;
+        if !shared.was_contributory() {
+            return Err(CoucouError::Crypto(
+                "non-contributory ephemeral X25519 public key".into(),
+            ));
+        }
+        let mut aead_key = derive_key(shared.as_bytes(), self.msg_id.as_bytes(), DOMAIN_VOICE_ENVELOPE)?;
         let aad = voice_aad(
             &self.msg_id,
             &self.sender_id,
@@ -297,7 +312,8 @@ impl VoiceEnvelope {
             self.duration_ms,
         );
         let cipher = XChaCha20Poly1305::new((&aead_key).into());
-        let plaintext = cipher
+        aead_key.zeroize();
+        let mut plaintext = cipher
             .decrypt(
                 XNonce::from_slice(&self.nonce),
                 Payload {
@@ -307,8 +323,19 @@ impl VoiceEnvelope {
             )
             .map_err(|_| CoucouError::Crypto("voice envelope decryption failed".into()))?;
 
-        let payload: VoicePayload = ciborium::from_reader(plaintext.as_slice())
-            .map_err(|e| CoucouError::Protocol(format!("cbor decode payload: {e}")))?;
+        let payload_res: Result<VoicePayload> = ciborium::from_reader(plaintext.as_slice())
+            .map_err(|e| CoucouError::Protocol(format!("cbor decode payload: {e}")));
+        plaintext.zeroize();
+        let payload = payload_res?;
+        if payload.format_version != 1 {
+            return Err(CoucouError::Protocol(format!(
+                "unsupported voice payload format_version {}",
+                payload.format_version
+            )));
+        }
+        if payload.duration_ms != self.duration_ms {
+            return Err(CoucouError::Crypto("voice payload duration mismatch".into()));
+        }
         Ok(payload)
     }
 
@@ -327,7 +354,7 @@ impl VoiceEnvelope {
             &self.nonce,
             &self.ciphertext,
         );
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| CoucouError::Crypto("invalid voice envelope signature".into()))
     }
 }
@@ -364,7 +391,7 @@ impl DeliveryAck {
             .map_err(|e| CoucouError::Crypto(format!("invalid ack key: {e}")))?;
         let sig = parse_ed25519_sig(&self.sig)?;
         let digest = ack_digest(&self.msg_id, &self.ack_sender_id, self.status, self.timestamp_utc);
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| CoucouError::Crypto("invalid delivery ack signature".into()))
     }
 }

@@ -139,11 +139,17 @@ public final class CoucouAppStore {
         restorePersistedProfileIfAny()
     }
 
-    private var dataDirectoryPath: String {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    private var dataDirectoryURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent("Coucou", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.path
+        CoucouKeychain.hardenDataDirectory(dir)
+        return dir
+    }
+
+    private var dataDirectoryPath: String {
+        dataDirectoryURL.path
     }
 
     private func loadPeerAddrMap() -> [String: String] {
@@ -188,13 +194,13 @@ public final class CoucouAppStore {
         defaults.set(map, forKey: customBoxNamesKey)
     }
 
-    private func loadNotifiedMsgIds() -> Set<String> {
-        Set(defaults.stringArray(forKey: notifiedMsgIdsKey) ?? [])
+    /// Ordered FIFO history of notified message IDs so evicting beyond 250 never drops recent alerts.
+    private func loadNotifiedMsgIdOrder() -> [String] {
+        defaults.stringArray(forKey: notifiedMsgIdsKey) ?? []
     }
 
-    private func saveNotifiedMsgIds(_ ids: Set<String>) {
-        // Keep bounded to the 250 most recent message IDs in UserDefaults.
-        let bounded = Array(ids.prefix(250))
+    private func saveNotifiedMsgIdOrder(_ orderedIds: [String]) {
+        let bounded = Array(orderedIds.suffix(250))
         defaults.set(bounded, forKey: notifiedMsgIdsKey)
     }
 
@@ -852,7 +858,8 @@ public final class CoucouAppStore {
         defaults.removeObject(forKey: notifiedMsgIdsKey)
         locallyPlayedIds.removeAll()
         CoucouNotificationManager.shared.updateBadge(unreadTotal: 0)
-        let dir = URL(fileURLWithPath: dataDirectoryPath, isDirectory: true)
+        CoucouKeychain.clearSecret()
+        let dir = dataDirectoryURL
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -865,12 +872,19 @@ public final class CoucouAppStore {
             rustClient = client
             return client
         }
-        let dir = dataDirectoryPath
+        let dirURL = dataDirectoryURL
+        let dir = dirURL.path
+        let hwSecret = CoucouKeychain.resolveHardwareSecret(dataDirectoryURL: dirURL)
         let task = Task.detached(priority: .userInitiated) { () throws -> CoucouCompanionClient in
             var lastError: Error?
             for attempt in 0..<3 {
                 do {
-                    return try CoucouCompanionClient(dataDir: dir, displayName: displayName, localOnly: false)
+                    return try CoucouCompanionClient.newWithSecret(
+                        dataDir: dir,
+                        displayName: displayName,
+                        hardwareSecret: hwSecret,
+                        localOnly: false
+                    )
                 } catch {
                     lastError = error
                     if attempt < 2 {
@@ -960,12 +974,14 @@ public final class CoucouAppStore {
         client: CoucouCompanionClient,
         peers: [FfiPeerSummary],
         notifyNew: Bool = true,
-        deferNotificationDelivery: Bool = false
+        deferNotificationDelivery: Bool = false,
+        peerOnlineOverrides: [String: Bool] = [:]
     ) -> [(senderName: String, durationSeconds: Int, msgId: UUID)] {
         let addrMap = loadPeerAddrMap()
         let deleted = loadDeletedPeerIds()
         let customNames = loadCustomBoxNames()
-        var notifiedIds = loadNotifiedMsgIds()
+        var notifiedOrder = loadNotifiedMsgIdOrder()
+        var notifiedSet = Set(notifiedOrder)
         var newlyArrivedForAlert: [(senderName: String, durationSeconds: Int, msgId: UUID)] = []
         var updated: [FamilyContactItem] = []
 
@@ -975,18 +991,14 @@ public final class CoucouAppStore {
             let ffiMsgs = (try? client.listMessages(peerNodeIdHex: peer.nodeIdHex)) ?? []
             let msgs: [VoiceMessageItem] = ffiMsgs.map { m in
                 let uid = UUID(uuidString: m.msgId) ?? UUID()
+                // Lazy PCM loading: reuse any already-loaded samples in RAM instead of re-decrypting
+                // every voice message from disk on the main thread every 5 seconds!
                 let prevPcm = existing?.messages.first(where: { $0.id == uid })?.pcmSamples ?? []
-                let pcm: [Int16]
-                if m.isIncoming {
-                    pcm = (try? client.readMessagePcm(msgId: m.msgId)) ?? prevPcm
-                } else {
-                    pcm = prevPcm.isEmpty ? Self.loadSentAudio(msgId: m.msgId) : prevPcm
-                }
                 let wave: [CGFloat]
                 if !m.waveformPeaks.isEmpty {
                     wave = m.waveformPeaks.map { max(0.18, CGFloat($0) / 255.0) }
-                } else if !pcm.isEmpty {
-                    wave = IOSVoiceAudioEngine.extractWaveform(from: pcm)
+                } else if !prevPcm.isEmpty {
+                    wave = IOSVoiceAudioEngine.extractWaveform(from: prevPcm)
                 } else {
                     wave = Self.sampleWaveform(seed: Int(m.durationMs))
                 }
@@ -1001,8 +1013,9 @@ public final class CoucouAppStore {
 
                 if m.isIncoming {
                     let key = uid.uuidString.lowercased()
-                    if !notifiedIds.contains(key) {
-                        notifiedIds.insert(key)
+                    if !notifiedSet.contains(key) {
+                        notifiedSet.insert(key)
+                        notifiedOrder.append(key)
                         if notifyNew && unread {
                             newlyArrivedForAlert.append((displayName, durationSecs, uid))
                         }
@@ -1015,12 +1028,13 @@ public final class CoucouAppStore {
                     durationSeconds: durationSecs,
                     createdAt: Date(timeIntervalSince1970: TimeInterval(m.createdAtUtc)),
                     waveform: wave,
-                    pcmSamples: pcm,
+                    pcmSamples: prevPcm,
                     deliveryState: state,
                     isUnread: unread
                 )
             }
 
+            let resolvedOnline = peerOnlineOverrides[peer.nodeIdHex] ?? existing?.isOnline ?? true
             updated.append(
                 FamilyContactItem(
                     id: existing?.id ?? UUID(),
@@ -1030,7 +1044,7 @@ public final class CoucouAppStore {
                     isBox: peer.deviceKind == .box,
                     color: Self.swiftColor(from: peer.color),
                     secondaryColor: peer.secondaryColor.map { Self.swiftColor(from: $0) },
-                    isOnline: existing?.isOnline ?? true,
+                    isOnline: resolvedOnline,
                     hasNfcCard: true,
                     cardUid: nil,
                     hasSpokenName: true,
@@ -1040,6 +1054,9 @@ public final class CoucouAppStore {
                     messages: msgs
                 )
             )
+            if let bIdx = managedBoxes.firstIndex(where: { $0.myPeerNodeIdHex == peer.nodeIdHex }) {
+                managedBoxes[bIdx].isOnline = resolvedOnline
+            }
         }
         conversations = updated
         // Keep managedBoxes in sync on relaunch ONLY for paired boxes where this phone is Admin.
@@ -1065,7 +1082,7 @@ public final class CoucouAppStore {
             }
         }
         persistCachedPeers()
-        saveNotifiedMsgIds(notifiedIds)
+        saveNotifiedMsgIdOrder(notifiedOrder)
 
         let unreadTotal = totalUnreadCount
         if !deferNotificationDelivery {
@@ -1232,7 +1249,11 @@ public final class CoucouAppStore {
 
         // 1. Real Rust `iroh` P2P delivery (physical iPhone <-> Raspberry Pi 3B!)
         if let client = rustClient, let peerHex = contact.peerNodeIdHex {
-            let pcmToSend = pcmSamples.isEmpty ? Self.fallbackTonePCM(seconds: durationSeconds) : pcmSamples
+            guard !pcmSamples.isEmpty else {
+                lastSyncError = "Enregistrement vide — vérifiez l’accès au micro."
+                return
+            }
+            let pcmToSend = pcmSamples
             let durationMs = UInt32(max(1, durationSeconds) * 1000)
             let addrJson = contact.irohAddrJson
             let optimisticID = UUID()
@@ -1309,6 +1330,18 @@ public final class CoucouAppStore {
             }
         }
         #endif
+    }
+
+    /// Lazily loads decoded 24 kHz PCM for playback on demand (keeps foreground 5 s sync zero-overhead!).
+    public func loadPcmForPlayback(message: VoiceMessageItem) -> [Int16] {
+        if !message.pcmSamples.isEmpty {
+            return message.pcmSamples
+        }
+        let idStr = message.id.uuidString.lowercased()
+        if message.isIncoming, let client = rustClient {
+            return (try? client.readMessagePcm(msgId: idStr)) ?? []
+        }
+        return Self.loadSentAudio(msgId: idStr)
     }
 
     public func markPlayed(contactID: UUID, messageID: UUID) {
@@ -1436,6 +1469,7 @@ public final class CoucouAppStore {
             let addrMap = loadPeerAddrMap()
             let deleted = loadDeletedPeerIds()
             let peers = (try? await Task.detached { try client.listPeers() }.value) ?? []
+            var onlineStatusByPeer: [String: Bool] = [:]
             for peer in peers where !deleted.contains(peer.nodeIdHex) {
                 if let addrJson = addrMap[peer.nodeIdHex] {
                     do {
@@ -1445,8 +1479,10 @@ public final class CoucouAppStore {
                         _ = try await Task.detached {
                             try client.pullFromBox(boxIrohAddrJson: addrJson)
                         }.value
+                        onlineStatusByPeer[peer.nodeIdHex] = true
                         lastSyncError = nil
                     } catch {
+                        onlineStatusByPeer[peer.nodeIdHex] = false
                         lastSyncError = "Boîte temporairement injoignable (\(peer.displayName))."
                     }
                 }
@@ -1455,7 +1491,8 @@ public final class CoucouAppStore {
                 client: client,
                 peers: peers,
                 notifyNew: true,
-                deferNotificationDelivery: awaitNotifications
+                deferNotificationDelivery: awaitNotifications,
+                peerOnlineOverrides: onlineStatusByPeer
             )
             if awaitNotifications {
                 let unreadTotal = totalUnreadCount
@@ -1603,7 +1640,27 @@ public final class CoucouAppStore {
             var le = sample.littleEndian
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
-        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        Self.pruneOldSentAudioFiles(maxFiles: 40)
+    }
+
+    private static func pruneOldSentAudioFiles(maxFiles: Int) {
+        let dir = sentAudioDirectory()
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), urls.count > maxFiles else {
+            return
+        }
+        let sorted = urls.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        for stale in sorted.dropFirst(maxFiles) {
+            try? FileManager.default.removeItem(at: stale)
+        }
     }
 
     private static func loadSentAudio(msgId: String) -> [Int16] {

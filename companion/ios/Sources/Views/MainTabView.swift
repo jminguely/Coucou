@@ -275,10 +275,12 @@ private struct CoucouConversationCard: View {
                             .font(.subheadline)
                             .foregroundStyle(CoucouTheme.statusOffline)
                     } else if let last = contact.messages.last {
+                        let d = max(1, last.durationSeconds)
+                        let durText = "\(d / 60):\(String(format: "%02d", d % 60))"
                         Label(
                             last.isIncoming
-                                ? "Vocal reçu • 0:\(String(format: "%02d", last.durationSeconds))"
-                                : "Vocal envoyé • 0:\(String(format: "%02d", last.durationSeconds))",
+                                ? "Vocal reçu • \(durText)"
+                                : "Vocal envoyé • \(durText)",
                             systemImage: last.isIncoming ? "waveform" : "arrow.up.circle.fill"
                         )
                         .font(.subheadline.monospacedDigit())

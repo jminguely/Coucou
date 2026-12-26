@@ -24,7 +24,7 @@ set -euo pipefail
 
 systemctl stop coucou-device || true
 install -m 0755 -o coucou -g coucou /tmp/coucou-device.new /data/app/slot_a/coucou-device
-rm -f /tmp/coucou-device.new
+rm -f /tmp/coucou-device.new /data/app/ota_state.json
 ln -sfn slot_a /data/app/current
 
 raspi-config nonint do_i2c 0 || true
@@ -37,11 +37,11 @@ cat >/etc/dbus-1/system.d/coucou-ble.conf <<'DBUS_EOF'
 <busconfig>
   <policy user="coucou">
     <allow send_destination="org.bluez"/>
-    <allow send_interface="org.bluez.GattManager1"/>
-    <allow send_interface="org.bluez.LEAdvertisingManager1"/>
-    <allow send_interface="org.bluez.Adapter1"/>
-    <allow send_interface="org.freedesktop.DBus.Properties"/>
-    <allow send_interface="org.freedesktop.DBus.ObjectManager"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.GattManager1"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.LEAdvertisingManager1"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.Adapter1"/>
+    <allow send_destination="org.bluez" send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="org.bluez" send_interface="org.freedesktop.DBus.ObjectManager"/>
   </policy>
 </busconfig>
 DBUS_EOF
@@ -49,8 +49,17 @@ DBUS_EOF
 mkdir -p /etc/polkit-1/rules.d
 cat >/etc/polkit-1/rules.d/50-coucou-wifi.rules <<'POLKIT_EOF'
 polkit.addRule(function(action, subject) {
-    if (subject.user === "coucou" && action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
-        return polkit.Result.YES;
+    if (subject.user === "coucou") {
+        var allowed = [
+            "org.freedesktop.NetworkManager.wifi.scan",
+            "org.freedesktop.NetworkManager.enable-disable-wifi",
+            "org.freedesktop.NetworkManager.network-control",
+            "org.freedesktop.NetworkManager.settings.modify.system",
+            "org.freedesktop.NetworkManager.settings.modify.own"
+        ];
+        if (allowed.indexOf(action.id) !== -1) {
+            return polkit.Result.YES;
+        }
     }
 });
 POLKIT_EOF
@@ -68,7 +77,7 @@ systemctl enable --now hciuart 2>/dev/null || true
 systemctl restart bluetooth || true
 sleep 2
 
-rm -rf /data/db/* /data/blobs/inbox/* /data/blobs/outbox/* /data/blobs/labels/* /data/identity/*
+rm -rf /data/db/* /data/blobs/inbox/* /data/blobs/outbox/* /data/blobs/labels/* /data/identity/* /data/timezone
 chown -R coucou:coucou /data
 chmod 0700 /data/identity
 

@@ -4,9 +4,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::{
     CoucouError, Result,
@@ -86,17 +88,36 @@ impl CoucouStore {
         fs::create_dir_all(data_dir.join("blobs/outbox"))?;
         fs::create_dir_all(data_dir.join("blobs/labels"))?;
         fs::create_dir_all(data_dir.join("identity"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(data_dir.join("identity"), fs::Permissions::from_mode(0o700));
+        }
 
         let key_path = data_dir.join("identity/device.key");
         let identity = if let Some(id) = identity_override {
-            write_file_atomic(&key_path, &id.to_raw_bytes())?;
+            let new_raw = id.to_raw_bytes();
+            let needs_write = match fs::read(&key_path) {
+                Ok(mut existing) => {
+                    let same = existing.as_slice() == new_raw.as_slice();
+                    existing.zeroize();
+                    !same
+                }
+                Err(_) => true,
+            };
+            if needs_write {
+                write_file_atomic(&key_path, &new_raw[..])?;
+            }
             id
         } else if key_path.exists() {
-            let raw = fs::read(&key_path)?;
-            DeviceIdentity::from_raw_bytes(&raw)?
+            let mut raw = fs::read(&key_path)?;
+            let res = DeviceIdentity::from_raw_bytes(&raw);
+            raw.zeroize();
+            res?
         } else {
             let id = DeviceIdentity::generate();
-            write_file_atomic(&key_path, &id.to_raw_bytes())?;
+            let raw = id.to_raw_bytes();
+            write_file_atomic(&key_path, &raw[..])?;
             id
         };
 
@@ -105,9 +126,11 @@ impl CoucouStore {
         let mut local_secret = [0u8; 32];
         local_secret.copy_from_slice(&raw_id[32..64]);
         let at_rest = AtRestCipher::new(&local_secret, hardware_serial)?;
+        local_secret.zeroize();
 
         let db_path = data_dir.join("db/coucou.sqlite");
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -304,24 +327,30 @@ impl CoucouStore {
         Ok(out)
     }
 
-    pub fn has_any_admin(&self) -> Result<bool> {
+    pub fn count_active_admins(&self) -> Result<u32> {
         let count: u32 = self.conn.query_row(
             "SELECT COUNT(*) FROM peers WHERE role = 'Admin' AND status = 'Active'",
             [],
             |r| r.get(0),
         )?;
-        Ok(count > 0)
+        Ok(count)
+    }
+
+    pub fn has_any_admin(&self) -> Result<bool> {
+        Ok(self.count_active_admins()? > 0)
     }
 
     pub fn revoke_peer(&self, node_id: &[u8; 32]) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE peers SET status = 'Revoked' WHERE node_id = ?1",
             params![node_id.as_slice()],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM nfc_cards WHERE peer_node_id = ?1",
             params![node_id.as_slice()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -335,7 +364,7 @@ impl CoucouStore {
 
     // ---- 1-to-1 NFC Cards ----
 
-    /// Assigns `card_uid` strictly 1-to-1 to `peer_node_id`.
+    /// Assigns `card_uid` strictly 1-to-1 to `peer_node_id` inside an atomic SQLite transaction.
     /// Replaces any prior binding for that card UID or that peer.
     pub fn assign_nfc_card(
         &self,
@@ -343,14 +372,16 @@ impl CoucouStore {
         peer_node_id: &[u8; 32],
         now_utc: i64,
     ) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM nfc_cards WHERE card_uid = ?1 OR peer_node_id = ?2",
             params![card_uid, peer_node_id.as_slice()],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO nfc_cards (card_uid, peer_node_id, assigned_at_utc) VALUES (?1, ?2, ?3)",
             params![card_uid, peer_node_id.as_slice(), now_utc],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -378,16 +409,21 @@ impl CoucouStore {
     }
 
     pub fn count_nfc_cards(&self) -> Result<u32> {
-        let count: u32 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM nfc_cards", [], |r| r.get(0))?;
+        let count: u32 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nfc_cards c JOIN peers p ON p.node_id = c.peer_node_id WHERE p.status = 'Active'",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(count)
     }
 
     pub fn list_nfc_cards(&self) -> Result<Vec<(String, [u8; 32])>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT card_uid, peer_node_id FROM nfc_cards ORDER BY assigned_at_utc ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT c.card_uid, c.peer_node_id FROM nfc_cards c
+             JOIN peers p ON p.node_id = c.peer_node_id
+             WHERE p.status = 'Active'
+             ORDER BY c.assigned_at_utc ASC",
+        )?;
         let rows = stmt.query_map([], |r| {
             let uid: String = r.get(0)?;
             let vec: Vec<u8> = r.get(1)?;
@@ -623,13 +659,22 @@ impl CoucouStore {
         ))
     }
 
-    /// Applies an incoming `DeliveryAck`: marks message Received/Played and purges the outbox blob.
-    pub fn apply_delivery_ack(&self, msg_id: Uuid, status: AckStatus, now_utc: i64) -> Result<()> {
+    /// Applies an incoming `DeliveryAck` strictly scoped to `expected_peer_id`:
+    /// marks the message Received/Played (never downgrading `Played` back to `Received`)
+    /// and purges the outbox blob.
+    pub fn apply_delivery_ack(
+        &self,
+        msg_id: Uuid,
+        expected_peer_id: &[u8; 32],
+        status: AckStatus,
+        now_utc: i64,
+    ) -> Result<()> {
         let rel: Option<String> = self
             .conn
             .query_row(
-                "SELECT blob_rel_path FROM messages WHERE msg_id = ?1 AND direction = 'Out'",
-                params![msg_id.to_string()],
+                "SELECT blob_rel_path FROM messages
+                 WHERE msg_id = ?1 AND direction = 'Out' AND peer_node_id = ?2",
+                params![msg_id.to_string(), expected_peer_id.as_slice()],
                 |r| r.get(0),
             )
             .optional()?;
@@ -639,15 +684,24 @@ impl CoucouStore {
             if full.exists() {
                 let _ = fs::remove_file(full);
             }
-            let (state_str, played_at) = match status {
-                AckStatus::Received => ("Received", None),
-                AckStatus::Played => ("Played", Some(now_utc)),
-            };
-            self.conn.execute(
-                "UPDATE messages SET state = ?1, played_at_utc = COALESCE(?2, played_at_utc)
-                 WHERE msg_id = ?3",
-                params![state_str, played_at, msg_id.to_string()],
-            )?;
+            match status {
+                AckStatus::Received => {
+                    self.conn.execute(
+                        "UPDATE messages
+                         SET state = CASE WHEN state = 'Played' THEN 'Played' ELSE 'Received' END
+                         WHERE msg_id = ?1 AND direction = 'Out' AND peer_node_id = ?2",
+                        params![msg_id.to_string(), expected_peer_id.as_slice()],
+                    )?;
+                }
+                AckStatus::Played => {
+                    self.conn.execute(
+                        "UPDATE messages
+                         SET state = 'Played', played_at_utc = COALESCE(played_at_utc, ?1)
+                         WHERE msg_id = ?2 AND direction = 'Out' AND peer_node_id = ?3",
+                        params![now_utc, msg_id.to_string(), expected_peer_id.as_slice()],
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -746,19 +800,25 @@ impl CoucouStore {
         }
         drop(stmt);
 
+        let tx = self.conn.unchecked_transaction()?;
         for (msg_id, rel) in &to_delete {
             let full = self.data_dir.join(rel);
             if full.exists() {
                 let _ = fs::remove_file(full);
             }
-            self.conn
-                .execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
+            tx.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
         }
+        // Also prune expired or consumed one-time invites so SQLite stays tidy.
+        tx.execute(
+            "DELETE FROM invites WHERE consumed_at_utc IS NOT NULL OR expires_at_utc < ?1",
+            params![now_utc],
+        )?;
+        tx.commit()?;
         Ok(to_delete.len())
     }
 }
 
-/// Crash-safe atomic file write: write temp file → `sync_all()` → atomic `rename()`.
+/// Crash-safe atomic file write: write `0600` temp file → `sync_all()` → atomic `rename()`.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -773,10 +833,14 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     );
     let tmp_path = parent.join(tmp_name);
     {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }

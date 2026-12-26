@@ -2,13 +2,22 @@
 //! role-based authorization (`Admin` vs `Contact`), outbox delivery, and mobile pull sync.
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{Endpoint, EndpointAddr, endpoint::presets};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+/// Hard cap on simultaneous inbound QUIC connections (anti-Slowloris DoS on Pi 3B).
+const MAX_CONCURRENT_INBOUND_CONNS: usize = 32;
+/// Hard per-stream I/O timeout for framed QUIC requests/replies.
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum byte budget per `PullBatch` response so batched envelopes never overflow `MAX_FRAME_BYTES`.
+const MAX_PULL_BATCH_BYTES: usize = 750 * 1024;
+/// Maximum paginated `PullRequest` rounds in one mobile sync pass.
+const MAX_PULL_BATCH_ROUNDS: usize = 16;
 
 use crate::{
     CoucouError, Result,
@@ -45,6 +54,7 @@ pub enum AdminHookEvent {
         reply_tx: tokio::sync::oneshot::Sender<AdminResult>,
     },
     TimezoneUpdated(String),
+    SettingsUpdated,
 }
 
 /// Mode of `iroh` endpoint binding.
@@ -108,12 +118,19 @@ impl CoucouNode {
         let name_clone = display_name.clone();
         let store_clone = Arc::clone(&store);
 
+        let conn_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNS));
+
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     incoming = ep_clone.accept() => {
                         let Some(incoming) = incoming else { break; };
+                        let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                            // Drop excess connections cleanly when saturated.
+                            drop(incoming);
+                            continue;
+                        };
                         let id = id_clone.clone();
                         let name = name_clone.clone();
                         let st = Arc::clone(&store_clone);
@@ -121,7 +138,8 @@ impl CoucouNode {
                         let hook = admin_tx.clone();
                         let mic = mic_status.clone();
                         tokio::spawn(async move {
-                            if let Ok(conn) = incoming.await {
+                            let _permit = permit;
+                            if let Ok(Ok(conn)) = tokio::time::timeout(STREAM_IO_TIMEOUT, incoming).await {
                                 let _ = handle_connection(conn, ep, id, name, device_kind, st, hook, mic).await;
                             }
                         });
@@ -241,7 +259,7 @@ impl CoucouNode {
             WireFrame::DeliveryAck(ack) => {
                 ack.verify(&envelope.recipient_id)?;
                 let st = lock_store(&self.store)?;
-                st.apply_delivery_ack(ack.msg_id, ack.status, now_utc)?;
+                st.apply_delivery_ack(ack.msg_id, &envelope.recipient_id, ack.status, now_utc)?;
                 Ok(())
             }
             WireFrame::Error { code, message } => Err(CoucouError::Unauthorized(format!(
@@ -253,55 +271,90 @@ impl CoucouNode {
         }
     }
 
-    /// Pulls queued messages from a box (used by iOS on app open / `BGAppRefreshTask`)
-    /// and sends back signed `DeliveryAck(Received)` receipts.
+    /// Pulls queued messages from a box in bounded paginated batches (used by iOS on app open /
+    /// `BGAppRefreshTask`), strictly enforcing sender/peer authorization, and sends back signed
+    /// `DeliveryAck(Received)` receipts.
     pub async fn pull_from_peer(&self, remote_addr: &EndpointAddr, now_utc: i64) -> Result<usize> {
-        let resp = self
-            .request_frame(
-                remote_addr,
-                &WireFrame::PullRequest {
-                    requester_id: self.identity.node_id(),
-                    wake_url: None,
-                },
-            )
-            .await?;
-
-        let WireFrame::PullBatch { envelopes, acks } = resp else {
-            return Err(CoucouError::Protocol(format!(
-                "unexpected response to pull: {resp:?}"
-            )));
-        };
-
-        let mut stored_count = 0usize;
-        for ack in acks {
-            if ack.verify(&ack.ack_sender_id).is_ok() {
-                let st = lock_store(&self.store)?;
-                st.apply_delivery_ack(ack.msg_id, ack.status, now_utc)?;
+        let remote_id: [u8; 32] = *remote_addr.id.as_bytes();
+        {
+            let st = lock_store(&self.store)?;
+            let active = st
+                .get_peer(&remote_id)?
+                .is_some_and(|p| p.status == PeerStatus::Active);
+            if !active {
+                return Err(CoucouError::Unauthorized(
+                    "cannot pull from unpaired or revoked peer".into(),
+                ));
             }
         }
 
-        for env in envelopes {
-            let sender_id = env.sender_id;
-            let payload = env.open(&self.identity, &sender_id)?;
-            {
-                let st = lock_store(&self.store)?;
-                if st.store_inbox_message(
-                    env.msg_id,
-                    &sender_id,
-                    payload.duration_ms,
-                    &payload.waveform_peaks,
-                    &payload.audio_bytes,
-                    env.created_at_utc,
-                )? {
-                    stored_count += 1;
+        let mut total_stored = 0usize;
+        for _ in 0..MAX_PULL_BATCH_ROUNDS {
+            let resp = self
+                .request_frame(
+                    remote_addr,
+                    &WireFrame::PullRequest {
+                        requester_id: self.identity.node_id(),
+                        wake_url: None,
+                    },
+                )
+                .await?;
+
+            let WireFrame::PullBatch { envelopes, acks } = resp else {
+                return Err(CoucouError::Protocol(format!(
+                    "unexpected response to pull: {resp:?}"
+                )));
+            };
+
+            for ack in acks {
+                if ack.ack_sender_id == remote_id && ack.verify(&remote_id).is_ok() {
+                    let st = lock_store(&self.store)?;
+                    st.apply_delivery_ack(ack.msg_id, &remote_id, ack.status, now_utc)?;
                 }
             }
-            let ack = DeliveryAck::sign(&self.identity, env.msg_id, AckStatus::Received, now_utc);
-            let _ = self
-                .request_frame(remote_addr, &WireFrame::DeliveryAck(ack))
-                .await;
+
+            if envelopes.is_empty() {
+                break;
+            }
+
+            let batch_len = envelopes.len();
+            let mut acked_any = false;
+            for env in envelopes {
+                if env.sender_id != remote_id {
+                    return Err(CoucouError::Unauthorized(
+                        "pulled envelope sender_id does not match authenticated remote peer".into(),
+                    ));
+                }
+                let payload = env.open(&self.identity, &remote_id)?;
+                {
+                    let st = lock_store(&self.store)?;
+                    if st.store_inbox_message(
+                        env.msg_id,
+                        &remote_id,
+                        payload.duration_ms,
+                        &payload.waveform_peaks,
+                        &payload.audio_bytes,
+                        env.created_at_utc,
+                    )? {
+                        total_stored += 1;
+                    }
+                }
+                let ack = DeliveryAck::sign(&self.identity, env.msg_id, AckStatus::Received, now_utc);
+                if self
+                    .request_frame(remote_addr, &WireFrame::DeliveryAck(ack))
+                    .await
+                    .is_ok()
+                {
+                    acked_any = true;
+                }
+            }
+
+            // If we failed to ACK anything, stop looping to avoid re-pulling the exact same batch.
+            if !acked_any || batch_len == 0 {
+                break;
+            }
         }
-        Ok(stored_count)
+        Ok(total_stored)
     }
 
     /// Completes a bilateral cryptographic invitation handshake with `inviter_addr`.
@@ -393,7 +446,9 @@ async fn handle_connection(
 ) -> Result<()> {
     let remote_id: [u8; 32] = *conn.remote_id().as_bytes();
 
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+    while let Ok(Ok((mut send, mut recv))) =
+        tokio::time::timeout(STREAM_IO_TIMEOUT, conn.accept_bi()).await
+    {
         let peer_record = {
             let st = lock_store(&store)?;
             st.get_peer(&remote_id)?
@@ -408,9 +463,9 @@ async fn handle_connection(
             MAX_UNAUTH_FRAME_BYTES
         };
 
-        let raw = match recv.read_to_end(max_size + 4).await {
-            Ok(b) => b,
-            Err(_) => break,
+        let raw = match tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_to_end(max_size + 4)).await {
+            Ok(Ok(b)) => b,
+            _ => break,
         };
         let frame = match decode_wire_frame(&raw, max_size) {
             Ok(f) => f,
@@ -445,9 +500,9 @@ async fn handle_connection(
             (Some(_peer), WireFrame::VoiceEnvelope(env)) => {
                 handle_voice_envelope(&store, &identity, &remote_id, &env, now)
             }
-            // Active peer: DeliveryAck
+            // Active peer: DeliveryAck (strictly scoped to remote_id — prevents cross-peer IDOR)
             (Some(_peer), WireFrame::DeliveryAck(ack)) => match ack.verify(&remote_id) {
-                Ok(()) => match lock_store(&store).and_then(|st| st.apply_delivery_ack(ack.msg_id, ack.status, now)) {
+                Ok(()) => match lock_store(&store).and_then(|st| st.apply_delivery_ack(ack.msg_id, &remote_id, ack.status, now)) {
                     Ok(()) => WireFrame::MessageAccepted { msg_id: ack.msg_id },
                     Err(e) => WireFrame::Error {
                         code: 500,
@@ -459,7 +514,7 @@ async fn handle_connection(
                     message: e.to_string(),
                 },
             },
-            // Active peer: PullRequest (mobile wake / sync)
+            // Active peer: PullRequest (mobile wake / sync) — paginated to stay well under MAX_FRAME_BYTES!
             (Some(_peer), WireFrame::PullRequest { requester_id, .. }) => {
                 if requester_id != remote_id {
                     WireFrame::Error {
@@ -468,10 +523,24 @@ async fn handle_connection(
                     }
                 } else {
                     match lock_store(&store).and_then(|st| st.pending_outbox_for_peer(&remote_id)) {
-                        Ok(envelopes) => WireFrame::PullBatch {
-                            envelopes,
-                            acks: Vec::new(),
-                        },
+                        Ok(all_envelopes) => {
+                            let mut batch = Vec::new();
+                            let mut approx_bytes = 0usize;
+                            for env in all_envelopes {
+                                let env_bytes = env.ciphertext.len() + env.sig.len() + 256;
+                                if !batch.is_empty()
+                                    && approx_bytes.saturating_add(env_bytes) > MAX_PULL_BATCH_BYTES
+                                {
+                                    break;
+                                }
+                                approx_bytes = approx_bytes.saturating_add(env_bytes);
+                                batch.push(env);
+                            }
+                            WireFrame::PullBatch {
+                                envelopes: batch,
+                                acks: Vec::new(),
+                            }
+                        }
                         Err(e) => WireFrame::Error {
                             code: 500,
                             message: e.to_string(),
@@ -487,7 +556,7 @@ async fn handle_connection(
                         message: "admin role required".into(),
                     }
                 } else {
-                    handle_admin_command(&store, &endpoint, &identity, device_kind, admin_tx.as_ref(), mic_status.as_ref(), cmd, now).await
+                    handle_admin_command(&store, &endpoint, &identity, device_kind, &remote_id, admin_tx.as_ref(), mic_status.as_ref(), cmd, now).await
                 }
             }
             _ => WireFrame::Error {
@@ -497,6 +566,11 @@ async fn handle_connection(
         };
 
         let _ = write_reply(&mut send, &reply).await;
+        if !is_active {
+            // Let the peer finish reading our single reply before closing an unauthenticated conn.
+            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            break;
+        }
     }
 
     Ok(())
@@ -602,26 +676,37 @@ async fn send_frame_on_endpoint(
     remote_addr: &EndpointAddr,
     frame: &WireFrame,
 ) -> Result<WireFrame> {
-    let conn = endpoint
-        .connect(remote_addr.clone(), COUCOU_ALPN)
-        .await
-        .map_err(|e| CoucouError::Transport(format!("iroh connect failed: {e}")))?;
+    let is_ota = matches!(frame, WireFrame::AdminCommand(AdminCommand::TriggerOtaUpdate));
+    let io_timeout = if is_ota {
+        Duration::from_secs(90)
+    } else {
+        STREAM_IO_TIMEOUT
+    };
 
-    let (mut send, mut recv) = conn
-        .open_bi()
+    let conn = tokio::time::timeout(
+        STREAM_IO_TIMEOUT,
+        endpoint.connect(remote_addr.clone(), COUCOU_ALPN),
+    )
+    .await
+    .map_err(|_| CoucouError::Transport("iroh connect timed out".into()))?
+    .map_err(|e| CoucouError::Transport(format!("iroh connect failed: {e}")))?;
+
+    let (mut send, mut recv) = tokio::time::timeout(STREAM_IO_TIMEOUT, conn.open_bi())
         .await
+        .map_err(|_| CoucouError::Transport("open_bi timed out".into()))?
         .map_err(|e| CoucouError::Transport(format!("open_bi failed: {e}")))?;
 
     let bytes = encode_wire_frame(frame, MAX_FRAME_BYTES)?;
-    send.write_all(&bytes)
+    tokio::time::timeout(STREAM_IO_TIMEOUT, send.write_all(&bytes))
         .await
+        .map_err(|_| CoucouError::Transport("stream write timed out".into()))?
         .map_err(|e| CoucouError::Transport(format!("stream write failed: {e}")))?;
     send.finish()
         .map_err(|e| CoucouError::Transport(format!("stream finish failed: {e}")))?;
 
-    let resp_bytes = recv
-        .read_to_end(MAX_FRAME_BYTES + 4)
+    let resp_bytes = tokio::time::timeout(io_timeout, recv.read_to_end(MAX_FRAME_BYTES + 4))
         .await
+        .map_err(|_| CoucouError::Transport("stream read timed out".into()))?
         .map_err(|e| CoucouError::Transport(format!("stream read failed: {e}")))?;
     decode_wire_frame(&resp_bytes, MAX_FRAME_BYTES)
 }
@@ -632,6 +717,7 @@ async fn handle_admin_command(
     endpoint: &Endpoint,
     identity: &DeviceIdentity,
     device_kind: DeviceKind,
+    caller_node_id: &[u8; 32],
     admin_tx: Option<&mpsc::UnboundedSender<AdminHookEvent>>,
     mic_status: Option<&Arc<Mutex<String>>>,
     cmd: AdminCommand,
@@ -642,9 +728,15 @@ async fn handle_admin_command(
         if let Some(tx) = admin_tx {
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             if tx.send(AdminHookEvent::TriggerOtaUpdate { reply_tx }).is_ok() {
-                let res = reply_rx.await.unwrap_or_else(|_| {
-                    AdminResult::Error("La boîte n’a pas répondu à la demande de mise à jour.".into())
-                });
+                let res = tokio::time::timeout(Duration::from_secs(85), reply_rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_else(|| {
+                        AdminResult::Error(
+                            "La boîte n’a pas répondu à la demande de mise à jour.".into(),
+                        )
+                    });
                 return WireFrame::AdminResult(res);
             }
         }
@@ -725,7 +817,12 @@ async fn handle_admin_command(
             WireFrame::AdminResult(res.unwrap_or_else(|e| AdminResult::Error(e.to_string())))
         }
         AdminCommand::SetSettings(settings) => match st.save_settings(&settings) {
-            Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
+            Ok(()) => {
+                if let Some(tx) = admin_tx {
+                    let _ = tx.send(AdminHookEvent::SettingsUpdated);
+                }
+                WireFrame::AdminResult(AdminResult::Ok)
+            }
             Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
         },
         AdminCommand::SetTimezone { tz_name } => {
@@ -752,10 +849,27 @@ async fn handle_admin_command(
                 }
             }
         }
-        AdminCommand::RevokePeer { peer_node_id } => match st.revoke_peer(&peer_node_id) {
-            Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
-            Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
-        },
+        AdminCommand::RevokePeer { peer_node_id } => {
+            if &peer_node_id == caller_node_id {
+                return WireFrame::AdminResult(AdminResult::Error(
+                    "Vous ne pouvez pas vous retirer vous-même.".into(),
+                ));
+            }
+            let target_is_admin = st
+                .get_peer(&peer_node_id)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.role == PeerRole::Admin && p.status == PeerStatus::Active);
+            if target_is_admin && st.count_active_admins().unwrap_or(0) <= 1 {
+                return WireFrame::AdminResult(AdminResult::Error(
+                    "Impossible de retirer le dernier administrateur de la boîte.".into(),
+                ));
+            }
+            match st.revoke_peer(&peer_node_id) {
+                Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
+                Err(e) => WireFrame::AdminResult(AdminResult::Error(e.to_string())),
+            }
+        }
         AdminCommand::RemoveNfcCard { peer_node_id } => {
             match st.remove_nfc_card_for_peer(&peer_node_id) {
                 Ok(()) => WireFrame::AdminResult(AdminResult::Ok),
@@ -775,8 +889,14 @@ async fn handle_admin_command(
             secondary_color,
             spoken_label_audio,
         } => {
+            let bounded_name: String = display_name.trim().chars().take(64).collect();
+            let final_name = if bounded_name.is_empty() {
+                "Contact".to_string()
+            } else {
+                bounded_name
+            };
             let res = (|| -> Result<()> {
-                st.update_peer_profile(&peer_node_id, &display_name, color, secondary_color)?;
+                st.update_peer_profile(&peer_node_id, &final_name, color, secondary_color)?;
                 if let Some(audio) = spoken_label_audio
                     && !audio.is_empty()
                 {
@@ -869,6 +989,11 @@ async fn accept_invite_from_box_admin(
     let inviter_addr: EndpointAddr = serde_json::from_str(inviter_iroh_addr_json)
         .map_err(|e| CoucouError::Protocol(format!("invalid inviter addr: {e}")))?;
     let invite = InvitePayload::from_uri(invite_uri)?;
+    if inviter_addr.id.as_bytes() != &invite.inviter_card.node_id {
+        return Err(CoucouError::Unauthorized(
+            "inviter address does not match signed invite identity".into(),
+        ));
+    }
     if invite.inviter_card.node_id == identity.node_id() {
         return Err(CoucouError::Protocol(
             "impossible de connecter une boîte à elle-même".into(),
@@ -928,8 +1053,9 @@ async fn accept_invite_from_box_admin(
 
 async fn write_reply(send: &mut iroh::endpoint::SendStream, frame: &WireFrame) -> Result<()> {
     let bytes = encode_wire_frame(frame, MAX_FRAME_BYTES)?;
-    send.write_all(&bytes)
+    tokio::time::timeout(STREAM_IO_TIMEOUT, send.write_all(&bytes))
         .await
+        .map_err(|_| CoucouError::Transport("reply write timed out".into()))?
         .map_err(|e| CoucouError::Transport(format!("reply write failed: {e}")))?;
     send.finish()
         .map_err(|e| CoucouError::Transport(format!("reply finish failed: {e}")))?;

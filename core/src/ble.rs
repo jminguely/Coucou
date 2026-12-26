@@ -12,7 +12,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit},
 };
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,7 @@ pub struct BleServerHello {
     pub box_node_id: [u8; 32],
     pub box_name: String,
     pub has_existing_admin: bool,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
     /// Confirms the 6-color SAS palette was used by the box (false on legacy v0.1-v0.3.1 boxes).
     #[serde(default)]
@@ -228,6 +229,7 @@ pub enum BleHandshakeReply {
 pub struct BleEncryptedFrame {
     pub counter: u64,
     pub nonce: [u8; 24],
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
@@ -285,6 +287,8 @@ pub enum BleResponse {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct BleSession {
     key: [u8; 32],
+    /// `true` for phone (client), `false` for box (server) — separates bidirectional AAD domains.
+    is_client: bool,
     tx_counter: u64,
     rx_counter: u64,
     confirmed: bool,
@@ -299,6 +303,13 @@ impl BleSession {
         self.confirmed = true;
     }
 
+    fn frame_aad(is_from_client: bool, counter: u64) -> [u8; 9] {
+        let mut aad = [0u8; 9];
+        aad[0] = if is_from_client { b'C' } else { b'S' };
+        aad[1..9].copy_from_slice(&counter.to_be_bytes());
+        aad
+    }
+
     pub fn encrypt_payload<T: Serialize>(&mut self, value: &T) -> Result<Vec<u8>> {
         let mut plaintext = Vec::new();
         ciborium::into_writer(value, &mut plaintext)
@@ -307,17 +318,22 @@ impl BleSession {
         OsRng.fill_bytes(&mut nonce);
         let cipher = XChaCha20Poly1305::new((&self.key).into());
         let counter = self.tx_counter;
-        self.tx_counter = self.tx_counter.saturating_add(1);
+        let next_counter = self
+            .tx_counter
+            .checked_add(1)
+            .ok_or_else(|| CoucouError::Crypto("ble tx counter exhausted".into()))?;
+        let aad = Self::frame_aad(self.is_client, counter);
         let ct = cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 chacha20poly1305::aead::Payload {
                     msg: &plaintext,
-                    aad: &counter.to_be_bytes(),
+                    aad: &aad,
                 },
             )
             .map_err(|_| CoucouError::Crypto("ble encrypt failed".into()))?;
         plaintext.zeroize();
+        self.tx_counter = next_counter;
 
         let frame = BleEncryptedFrame {
             counter,
@@ -342,19 +358,28 @@ impl BleSession {
         if frame.counter < self.rx_counter {
             return Err(CoucouError::Unauthorized("replayed ble frame counter".into()));
         }
+        let next_rx = frame
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| CoucouError::Unauthorized("ble rx counter overflow".into()))?;
         let cipher = XChaCha20Poly1305::new((&self.key).into());
-        let plaintext = cipher
+        // Expect peer's direction tag (opposite of `self.is_client`).
+        let aad = Self::frame_aad(!self.is_client, frame.counter);
+        let mut plaintext = cipher
             .decrypt(
                 XNonce::from_slice(&frame.nonce),
                 chacha20poly1305::aead::Payload {
                     msg: &frame.ciphertext,
-                    aad: &frame.counter.to_be_bytes(),
+                    aad: &aad,
                 },
             )
             .map_err(|_| CoucouError::Crypto("ble decrypt failed".into()))?;
-        self.rx_counter = frame.counter.saturating_add(1);
-        ciborium::from_reader(plaintext.as_slice())
-            .map_err(|e| CoucouError::Protocol(format!("ble payload decode: {e}")))
+        let decoded: Result<T> = ciborium::from_reader(plaintext.as_slice())
+            .map_err(|e| CoucouError::Protocol(format!("ble payload decode: {e}")));
+        plaintext.zeroize();
+        let value = decoded?;
+        self.rx_counter = next_rx;
+        Ok(value)
     }
 
     /// Server-side security guard: blocks every privileged command until physical Green press.
@@ -436,17 +461,25 @@ impl BleClientHandshake {
             .map_err(|_| CoucouError::Crypto("invalid server hello signature length".into()))?;
         let sig = Signature::from_bytes(&sig_bytes);
         let transcript = server_hello_transcript(
+            server_hello.protocol_version,
             &self.eph_pk,
             &server_hello.box_ephemeral_pk,
             &server_hello.box_node_id,
+            &server_hello.box_name,
             server_hello.has_existing_admin,
+            server_hello.palette_v3,
         );
-        vk.verify(&transcript, &sig)
+        vk.verify_strict(&transcript, &sig)
             .map_err(|_| CoucouError::Unauthorized("invalid box BLE signature".into()))?;
 
         let shared = self
             .eph_sk
             .diffie_hellman(&X25519PublicKey::from(server_hello.box_ephemeral_pk));
+        if !shared.was_contributory() {
+            return Err(CoucouError::Crypto(
+                "non-contributory box BLE X25519 key".into(),
+            ));
+        }
         let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
         let sas = SasColorDuo::derive_with_palette(
             &self.eph_pk,
@@ -458,6 +491,7 @@ impl BleClientHandshake {
         Ok(BleClientHandshakeResult {
             session: BleSession {
                 key,
+                is_client: true,
                 tx_counter: 0,
                 rx_counter: 0,
                 confirmed: false,
@@ -532,17 +566,28 @@ impl BleHandshakeGate {
         let box_eph_pk = X25519PublicKey::from(&box_eph_sk).to_bytes();
         let box_node_id = self.identity.node_id();
 
+        let shared = box_eph_sk.diffie_hellman(&X25519PublicKey::from(hello.phone_ephemeral_pk));
+        if !shared.was_contributory() {
+            self.record_failure(now_utc);
+            return Err(CoucouError::Crypto(
+                "non-contributory phone BLE X25519 key".into(),
+            ));
+        }
+
+        let bounded_name: String = box_name.trim().chars().take(64).collect();
+        let use_v3 = hello.palette_v3;
         let transcript = server_hello_transcript(
+            BLE_PROTOCOL_VERSION,
             &hello.phone_ephemeral_pk,
             &box_eph_pk,
             &box_node_id,
+            &bounded_name,
             has_existing_admin,
+            use_v3,
         );
         let signature = self.identity.signing_key().sign(&transcript).to_bytes().to_vec();
 
-        let shared = box_eph_sk.diffie_hellman(&X25519PublicKey::from(hello.phone_ephemeral_pk));
         let key = derive_key(shared.as_bytes(), &transcript, DOMAIN_BLE_SESSION)?;
-        let use_v3 = hello.palette_v3;
         let sas = SasColorDuo::derive_with_palette(
             &hello.phone_ephemeral_pk,
             &box_eph_pk,
@@ -554,7 +599,7 @@ impl BleHandshakeGate {
             protocol_version: BLE_PROTOCOL_VERSION,
             box_ephemeral_pk: box_eph_pk,
             box_node_id,
-            box_name: box_name.to_string(),
+            box_name: bounded_name,
             has_existing_admin,
             signature,
             palette_v3: use_v3,
@@ -567,6 +612,7 @@ impl BleHandshakeGate {
             reply_bytes,
             BleSession {
                 key,
+                is_client: false,
                 tx_counter: 0,
                 rx_counter: 0,
                 confirmed: false,
@@ -606,17 +652,23 @@ impl BleHandshakeGate {
 }
 
 fn server_hello_transcript(
+    protocol_version: u8,
     phone_eph_pk: &[u8; 32],
     box_eph_pk: &[u8; 32],
     box_node_id: &[u8; 32],
+    box_name: &str,
     has_existing_admin: bool,
+    palette_v3: bool,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_BLE_SERVER_HELLO);
+    hasher.update([protocol_version]);
     hasher.update(phone_eph_pk);
     hasher.update(box_eph_pk);
     hasher.update(box_node_id);
-    hasher.update([u8::from(has_existing_admin)]);
+    hasher.update((box_name.len() as u32).to_be_bytes());
+    hasher.update(box_name.as_bytes());
+    hasher.update([u8::from(has_existing_admin), u8::from(palette_v3)]);
     hasher.finalize().into()
 }
 

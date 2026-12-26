@@ -207,33 +207,179 @@ pub fn extract_waveform_peaks(samples: &[i16], bar_count: usize) -> Vec<u8> {
     peaks
 }
 
-/// Encodes mono i16 PCM into a lightweight framed container (little-endian PCM v1 in dev/test;
-/// drop-in replaceable with Opus 24 kbps frames when the `opus` codec feature is enabled).
-pub fn encode_audio_pcm_v1(samples: &[i16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + samples.len() * 2);
-    out.extend_from_slice(b"CCAU"); // Coucou Audio frame magic
-    out.extend_from_slice(&SAMPLE_RATE_HZ.to_le_bytes());
-    for &s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
+/// Wideband speech rate used inside `CCAD` IMA-ADPCM frames (16 kHz = 8 kHz bandwidth,
+/// ~8 KiB/s -> 480 KiB for a full 60-second recording!).
+const ADPCM_SAMPLE_RATE_HZ: u32 = 16_000;
+
+const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+fn resample_linear_i16(samples: &[i16], from_hz: u32, to_hz: u32) -> Vec<i16> {
+    if samples.is_empty() || from_hz == 0 || to_hz == 0 || from_hz == to_hz {
+        return samples.to_vec();
+    }
+    let out_len = (((samples.len() as u64) * u64::from(to_hz)) / u64::from(from_hz)).max(1) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let ratio = f64::from(from_hz) / f64::from(to_hz);
+    let last_idx = samples.len() - 1;
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos.floor() as usize).min(last_idx);
+        let next = (idx + 1).min(last_idx);
+        let frac = pos - (idx as f64);
+        let interp = f64::from(samples[idx]) * (1.0 - frac) + f64::from(samples[next]) * frac;
+        out.push(interp.round().clamp(-32768.0, 32767.0) as i16);
     }
     out
 }
 
-/// Decodes a `CCAU` audio frame back into mono i16 PCM samples.
+fn ima_step_decode(nibble: u8, predictor: &mut i32, index: &mut usize) -> i16 {
+    let step = IMA_STEP_TABLE[*index];
+    let mut diff = step >> 3;
+    if (nibble & 1) != 0 {
+        diff += step >> 2;
+    }
+    if (nibble & 2) != 0 {
+        diff += step >> 1;
+    }
+    if (nibble & 4) != 0 {
+        diff += step;
+    }
+    if (nibble & 8) != 0 {
+        *predictor -= diff;
+    } else {
+        *predictor += diff;
+    }
+    *predictor = (*predictor).clamp(-32768, 32767);
+    let next_idx = (*index as i32) + i32::from(IMA_INDEX_TABLE[usize::from(nibble & 0x0F)]);
+    *index = next_idx.clamp(0, 88) as usize;
+    *predictor as i16
+}
+
+fn ima_step_encode(sample: i16, predictor: &mut i32, index: &mut usize) -> u8 {
+    let step = IMA_STEP_TABLE[*index];
+    let mut diff = i32::from(sample) - *predictor;
+    let mut nibble: u8 = 0;
+    if diff < 0 {
+        nibble = 8;
+        diff = -diff;
+    }
+    if diff >= step {
+        nibble |= 4;
+        diff -= step;
+    }
+    if diff >= (step >> 1) {
+        nibble |= 2;
+        diff -= step >> 1;
+    }
+    if diff >= (step >> 2) {
+        nibble |= 1;
+    }
+    let _ = ima_step_decode(nibble, predictor, index);
+    nibble
+}
+
+/// Encodes mono 24 kHz i16 PCM into a compact `CCAD` wideband 16 kHz IMA-ADPCM container
+/// (~8 KiB/s -> ~480 KiB for a full 60-second voice message, 6x smaller than raw 24 kHz PCM
+/// and >20x smaller on the wire with CBOR byte strings).
+pub fn encode_audio_pcm_v1(samples: &[i16]) -> Vec<u8> {
+    let down = resample_linear_i16(samples, SAMPLE_RATE_HZ, ADPCM_SAMPLE_RATE_HZ);
+    let count = down.len() as u32;
+    let initial_pred = down.first().copied().unwrap_or(0);
+    let nibble_count = down.len().saturating_sub(1);
+    let packed_bytes = nibble_count.div_ceil(2);
+
+    let mut out = Vec::with_capacity(16 + packed_bytes);
+    out.extend_from_slice(b"CCAD");
+    out.extend_from_slice(&ADPCM_SAMPLE_RATE_HZ.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&initial_pred.to_le_bytes());
+    out.push(0); // initial_step_index
+    out.push(0); // reserved
+
+    let mut predictor = i32::from(initial_pred);
+    let mut index: usize = 0;
+    let mut low_nibble: Option<u8> = None;
+    for &s in down.iter().skip(1) {
+        let nib = ima_step_encode(s, &mut predictor, &mut index);
+        if let Some(lo) = low_nibble.take() {
+            out.push((lo & 0x0F) | ((nib & 0x0F) << 4));
+        } else {
+            low_nibble = Some(nib);
+        }
+    }
+    if let Some(lo) = low_nibble {
+        out.push(lo & 0x0F);
+    }
+    out
+}
+
+/// Decodes either a compact `CCAD` IMA-ADPCM frame or a legacy `CCAU` raw PCM frame
+/// back into mono 24 kHz (`SAMPLE_RATE_HZ`) i16 PCM samples.
 pub fn decode_audio_pcm_v1(bytes: &[u8]) -> Option<Vec<i16>> {
-    if bytes.len() < 8 || &bytes[0..4] != b"CCAU" {
+    if bytes.len() < 8 {
         return None;
     }
-    let body = &bytes[8..];
-    let (chunks, remainder) = body.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
+    match &bytes[0..4] {
+        b"CCAU" => {
+            let sr = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if !(8_000..=48_000).contains(&sr) {
+                return None;
+            }
+            let body = &bytes[8..];
+            let (chunks, remainder) = body.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(chunks.len());
+            for pair in chunks {
+                out.push(i16::from_le_bytes(*pair));
+            }
+            Some(resample_linear_i16(&out, sr, SAMPLE_RATE_HZ))
+        }
+        b"CCAD" => {
+            if bytes.len() < 16 {
+                return None;
+            }
+            let sr = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            if !(8_000..=48_000).contains(&sr) || count > 4_000_000 {
+                return None;
+            }
+            if count == 0 {
+                return Some(Vec::new());
+            }
+            let initial_pred = i16::from_le_bytes([bytes[12], bytes[13]]);
+            let initial_idx = usize::from(bytes[14]);
+            if initial_idx > 88 {
+                return None;
+            }
+            let needed_nibbles = count - 1;
+            let body = &bytes[16..];
+            if body.len() < needed_nibbles.div_ceil(2) {
+                return None;
+            }
+
+            let mut decoded = Vec::with_capacity(count);
+            decoded.push(initial_pred);
+            let mut predictor = i32::from(initial_pred);
+            let mut index = initial_idx;
+            for n in 0..needed_nibbles {
+                let byte = body[n / 2];
+                let nib = if n % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+                decoded.push(ima_step_decode(nib, &mut predictor, &mut index));
+            }
+            Some(resample_linear_i16(&decoded, sr, SAMPLE_RATE_HZ))
+        }
+        _ => None,
     }
-    let mut out = Vec::with_capacity(chunks.len());
-    for pair in chunks {
-        out.push(i16::from_le_bytes(*pair));
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -284,5 +430,29 @@ mod tests {
         let samples = vec![0i16, 16_384, -32_767, 8_192, 0, 4_096, 12_000, -24_000];
         let peaks = extract_waveform_peaks(&samples, 32);
         assert_eq!(peaks.len(), 32);
+    }
+
+    #[test]
+    fn adpcm_60s_voice_fits_well_under_half_megabyte_and_decodes_legacy_ccau() {
+        // 60 s of 24 kHz voice (1_440_000 samples = 2.88 MB raw)
+        let sr = f64::from(SAMPLE_RATE_HZ);
+        let sixty_sec: Vec<i16> = (0..(SAMPLE_RATE_HZ as usize * 60))
+            .map(|i| ((2.0 * PI * 440.0 * (i as f64) / sr).sin() * 12_000.0) as i16)
+            .collect();
+        let encoded = encode_audio_pcm_v1(&sixty_sec);
+        assert_eq!(&encoded[0..4], b"CCAD");
+        // Must be ~480 KiB (well below 1 MiB MAX_FRAME_BYTES!)
+        assert!(encoded.len() < 500_000, "encoded 60s was {} bytes", encoded.len());
+        let decoded = decode_audio_pcm_v1(&encoded).unwrap_or_default();
+        assert_eq!(decoded.len(), sixty_sec.len());
+
+        // Legacy CCAU frames still decode cleanly!
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"CCAU");
+        legacy.extend_from_slice(&SAMPLE_RATE_HZ.to_le_bytes());
+        for s in [100i16, -200, 300, -400] {
+            legacy.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(decode_audio_pcm_v1(&legacy), Some(vec![100, -200, 300, -400]));
     }
 }

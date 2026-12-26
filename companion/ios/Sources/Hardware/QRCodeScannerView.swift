@@ -120,20 +120,22 @@ struct QRCodeScannerSheet: View {
         #endif
     }
 
-    private func handleCode(_ code: String) {
+    @discardableResult
+    private func handleCode(_ code: String) -> Bool {
         guard code.hasPrefix(expectedPrefix) else {
             scanError = "Ce QR code ne correspond pas à Coucou."
-            return
+            return false
         }
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(.success)
         onScanned(code)
         dismiss()
+        return true
     }
 }
 
 private struct CameraQRPreviewRepresentable: UIViewControllerRepresentable {
-    let onDetected: (String) -> Void
+    let onDetected: (String) -> Bool
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
@@ -145,10 +147,11 @@ private struct CameraQRPreviewRepresentable: UIViewControllerRepresentable {
 }
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onDetected: ((String) -> Void)?
+    var onDetected: ((String) -> Bool)?
     private let session = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var hasDelivered = false
+    private var lastRejectedAt: Date = .distantPast
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -211,8 +214,14 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         }
         Task { @MainActor [weak self] in
             guard let self, !self.hasDelivered else { return }
-            self.hasDelivered = true
-            self.onDetected?(value)
+            if Date().timeIntervalSince(self.lastRejectedAt) < 1.2 {
+                return
+            }
+            if self.onDetected?(value) == true {
+                self.hasDelivered = true
+            } else {
+                self.lastRejectedAt = Date()
+            }
         }
     }
 }

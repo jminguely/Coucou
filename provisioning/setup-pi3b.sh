@@ -46,7 +46,7 @@ chmod 0700 /data/identity
 
 echo "==> 4. Installing strict nftables firewall (zero inbound ports on wlan0 in prod)"
 apt-get update
-apt-get install -y --no-install-recommends nftables bluez network-manager i2c-tools alsa-utils
+apt-get install -y --no-install-recommends nftables bluez network-manager i2c-tools alsa-utils parted
 install -m 0644 "$(dirname "$0")/nftables.conf" /etc/nftables.conf
 if [[ "${COUCOU_DEV_SSH:-0}" == "1" ]]; then
     echo "    (COUCOU_DEV_SSH=1: allowing SSH tcp/22 and mDNS udp/5353 for local bench bring-up)"
@@ -71,18 +71,18 @@ else
     fi
 fi
 
-echo "==> 6. Installing BlueZ D-Bus policy for 'coucou' and systemd service"
+echo "==> 6. Installing BlueZ D-Bus policy for 'coucou', OTA guard, journald cap, and systemd service"
 cat >/etc/dbus-1/system.d/coucou-ble.conf <<'EOF'
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <policy user="coucou">
     <allow send_destination="org.bluez"/>
-    <allow send_interface="org.bluez.GattManager1"/>
-    <allow send_interface="org.bluez.LEAdvertisingManager1"/>
-    <allow send_interface="org.bluez.Adapter1"/>
-    <allow send_interface="org.freedesktop.DBus.Properties"/>
-    <allow send_interface="org.freedesktop.DBus.ObjectManager"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.GattManager1"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.LEAdvertisingManager1"/>
+    <allow send_destination="org.bluez" send_interface="org.bluez.Adapter1"/>
+    <allow send_destination="org.bluez" send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="org.bluez" send_interface="org.freedesktop.DBus.ObjectManager"/>
   </policy>
 </busconfig>
 EOF
@@ -90,13 +90,51 @@ systemctl reload dbus || true
 mkdir -p /etc/polkit-1/rules.d
 cat >/etc/polkit-1/rules.d/50-coucou-wifi.rules <<'EOF'
 polkit.addRule(function(action, subject) {
-    if (subject.user === "coucou" && action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
-        return polkit.Result.YES;
+    if (subject.user === "coucou") {
+        var allowed = [
+            "org.freedesktop.NetworkManager.wifi.scan",
+            "org.freedesktop.NetworkManager.enable-disable-wifi",
+            "org.freedesktop.NetworkManager.network-control",
+            "org.freedesktop.NetworkManager.settings.modify.system",
+            "org.freedesktop.NetworkManager.settings.modify.own"
+        ];
+        if (allowed.indexOf(action.id) !== -1) {
+            return polkit.Result.YES;
+        }
     }
 });
 EOF
 chmod 0644 /etc/polkit-1/rules.d/50-coucou-wifi.rules
 systemctl restart polkit 2>/dev/null || true
+
+# Cap journald RAM usage so tmpfs under OverlayFS never exhausts Pi 3B memory
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nRuntimeMaxUse=32M\nSystemMaxUse=32M\n' >/etc/systemd/journald.conf.d/coucou.conf
+
+# Standalone OTA A/B boot guard on rootfs: runs even if a staged binary in slot_a/slot_b is corrupt!
+cat >/usr/local/sbin/coucou-ota-guard.sh <<'GUARD'
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="${1:-/data/app}"
+CUR_BIN="${APP_DIR}/current/coucou-device"
+if [[ -x "${CUR_BIN}" ]] && "${CUR_BIN}" --ota-guard "${APP_DIR}"; then
+    exit 0
+fi
+# Fallback pure-shell rollback if the staged binary itself crashed or failed to execute!
+STATE="${APP_DIR}/ota_state.json"
+if [[ -f "${STATE}" ]]; then
+    CONFIRMED="$(sed -nE 's/.*"confirmed_slot"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "${STATE}" | head -n1)"
+    TARGET="slot_a"
+    [[ "${CONFIRMED}" == "SlotB" ]] && TARGET="slot_b"
+    echo "coucou-ota-guard.sh: staged binary failed — rolling back to ${TARGET}" >&2
+    ln -sfn "${TARGET}" "${APP_DIR}/current"
+    printf '{"confirmed_slot":"%s","active_slot":"%s","pending_boot_attempts":0}\n' \
+        "${CONFIRMED:-SlotA}" "${CONFIRMED:-SlotA}" > "${STATE}.tmp"
+    mv -f "${STATE}.tmp" "${STATE}"
+    sync
+fi
+GUARD
+chmod 0755 /usr/local/sbin/coucou-ota-guard.sh
 mkdir -p /etc/NetworkManager/conf.d
 printf '[connection]\nwifi.powersave = 2\n' >/etc/NetworkManager/conf.d/coucou-wifi-powersave.conf
 
