@@ -36,7 +36,7 @@ Ce guide documente la **révision V2** de la boîte Coucou basée sur un **Raspb
 ### Interface tactile, LEDs & NFC
 | Qté | Composant | Spécification / Référence | Remarque |
 | :---: | :--- | :--- | :--- |
-| 1 | **Boîtier** | **Teko 215P.5** ABS (`216 × 130 × 80,5 mm`) | Ou boîtier plus compact possible grâce au format Zero 2 WH |
+| 1 | **Boîtier** | **Teko 215P.5** ABS (`216 × 130 × 80,5 mm`) | Ou **Teko 115P.5** compact (`161 × 95 × 64 mm`) — voir [Prototype-v2.md](Prototype-v2.md) |
 | 2 | **Boutons arcade 33 mm** | 1× **Rouge** (Parler) + 1× **Vert** (Écouter) | Microswitches uniquement (LEDs internes 5–12 V non câblées) |
 | 1 | **Anneau LED 12× WS2812B** | NeoPixel 12 LEDs RGB (5 V) | Piloté en SPI0 (`GPIO 10`), 12 trous directs dans le panneau PVC |
 | 1 | **Résistance `220 Ω` à `330 Ω`** | 1/4 W (0,25 W) | En série sur la broche `DIN` de l’anneau WS2812B |

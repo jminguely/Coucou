@@ -79,7 +79,7 @@
 - [ ] **Souvenirs favoris & export `.m4a`** : épingler des messages vocaux précieux sur l'iPhone (survivent aux 7 jours de la boîte) + export vers Fichiers/Photos.
 
 ### 🛠️ Phase P2 — Hardware V2 (Raspberry Pi Zero 2 WH + Audio Pro)
-*(cf. [hardware/RASPI-ZERO.md](hardware/RASPI-ZERO.md))*
+*(cf. [hardware/RASPI-ZERO.md](hardware/RASPI-ZERO.md) · Liste de courses & plan Teko 115P.5 : [hardware/Prototype-v2.md](hardware/Prototype-v2.md))*
 - [ ] **Support micro I2S (`SPH0645LM4H` / `INMP441`)** : détection auto USB/I2S, overlay device-tree full-duplex, filtre passe-haut DC-offset dédié.
 - [ ] **Zéro pop matériel via broche `SD` du MAX98357A (`GPIO 25`)** : polarité configurable (transistor NPN/MOSFET ou direct) + séquençage `ChimeStartTalk` → `SD=OFF` → `arecord`.
 - [ ] **File d'attente audio (`AudioQueue`)** : enchaînement sans coupure (`CarteAssociee` + prénom vocal) et synchro exacte durée LED/QuickReply.
