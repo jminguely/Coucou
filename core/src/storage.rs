@@ -158,7 +158,8 @@ impl CoucouStore {
                 quiet_start_min INTEGER NOT NULL,
                 quiet_end_min INTEGER NOT NULL,
                 active_led_pct INTEGER NOT NULL,
-                quiet_led_pct INTEGER NOT NULL
+                quiet_led_pct INTEGER NOT NULL,
+                wait_for_reply_before_next INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS peers (
@@ -210,13 +211,18 @@ impl CoucouStore {
         let _ = self
             .conn
             .execute("ALTER TABLE peers ADD COLUMN secondary_color_id TEXT", []);
+        // Idempotent migration for `wait_for_reply_before_next` option.
+        let _ = self.conn.execute(
+            "ALTER TABLE box_settings ADD COLUMN wait_for_reply_before_next INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         // Seed default box settings if missing.
         let defaults = BoxSettings::default();
         self.conn.execute(
             "INSERT OR IGNORE INTO box_settings
-             (id, box_name, max_volume_pct, quiet_start_min, quiet_end_min, active_led_pct, quiet_led_pct)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+             (id, box_name, max_volume_pct, quiet_start_min, quiet_end_min, active_led_pct, quiet_led_pct, wait_for_reply_before_next)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 defaults.box_name,
                 defaults.max_volume_pct,
@@ -224,6 +230,7 @@ impl CoucouStore {
                 defaults.quiet_end_min,
                 defaults.active_led_pct,
                 defaults.quiet_led_pct,
+                i32::from(defaults.wait_for_reply_before_next),
             ],
         )?;
         Ok(())
@@ -234,10 +241,11 @@ impl CoucouStore {
     pub fn get_settings(&self) -> Result<BoxSettings> {
         self.conn
             .query_row(
-                "SELECT box_name, max_volume_pct, quiet_start_min, quiet_end_min, active_led_pct, quiet_led_pct
+                "SELECT box_name, max_volume_pct, quiet_start_min, quiet_end_min, active_led_pct, quiet_led_pct, wait_for_reply_before_next
                  FROM box_settings WHERE id = 1",
                 [],
                 |r| {
+                    let wait_flag: i32 = r.get(6)?;
                     Ok(BoxSettings {
                         box_name: r.get(0)?,
                         max_volume_pct: r.get(1)?,
@@ -245,6 +253,7 @@ impl CoucouStore {
                         quiet_end_min: r.get(3)?,
                         active_led_pct: r.get(4)?,
                         quiet_led_pct: r.get(5)?,
+                        wait_for_reply_before_next: wait_flag != 0,
                     })
                 },
             )
@@ -256,7 +265,8 @@ impl CoucouStore {
         self.conn.execute(
             "UPDATE box_settings
              SET box_name = ?1, max_volume_pct = ?2, quiet_start_min = ?3,
-                 quiet_end_min = ?4, active_led_pct = ?5, quiet_led_pct = ?6
+                 quiet_end_min = ?4, active_led_pct = ?5, quiet_led_pct = ?6,
+                 wait_for_reply_before_next = ?7
              WHERE id = 1",
             params![
                 s.box_name,
@@ -265,6 +275,7 @@ impl CoucouStore {
                 s.quiet_end_min,
                 s.active_led_pct,
                 s.quiet_led_pct,
+                i32::from(s.wait_for_reply_before_next),
             ],
         )?;
         Ok(())
@@ -463,6 +474,25 @@ impl CoucouStore {
             |r| r.get(0),
         )?;
         Ok(count)
+    }
+
+    /// Returns true if the most recent message exchanged with `peer_node_id` is outgoing (`Out`),
+    /// meaning the contact has not yet replied since the last message sent by this box.
+    /// Applies to all contacts (phones and boxes), unlocks immediately on any incoming message
+    /// (even before playback), and has no time expiry.
+    pub fn has_unanswered_outgoing(&self, peer_node_id: &[u8; 32]) -> Result<bool> {
+        let dir: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT direction FROM messages
+                 WHERE peer_node_id = ?1
+                 ORDER BY created_at_utc DESC, rowid DESC
+                 LIMIT 1",
+                params![peer_node_id.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(dir.as_deref() == Some("Out"))
     }
 
     // ---- One-Time Invites ----
@@ -790,8 +820,17 @@ impl CoucouStore {
                    ORDER BY m2.created_at_utc DESC LIMIT 1
                )
              UNION
-             SELECT msg_id, blob_rel_path FROM messages
-             WHERE direction = 'Out' AND created_at_utc < ?2",
+             SELECT m.msg_id, m.blob_rel_path FROM messages m
+             WHERE m.direction = 'Out'
+               AND m.created_at_utc < ?2
+               AND EXISTS (
+                   SELECT 1 FROM messages m3
+                   WHERE m3.peer_node_id = m.peer_node_id
+                     AND (
+                         m3.created_at_utc > m.created_at_utc
+                         OR (m3.created_at_utc = m.created_at_utc AND m3.rowid > m.rowid)
+                     )
+               )",
         )?;
 
         let mut to_delete: Vec<(String, String)> = Vec::new();
@@ -1007,6 +1046,58 @@ mod tests {
             store.read_spoken_label(&mamie.node_id())?,
             Some(b"label-audio".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_reply_setting_and_unanswered_outgoing_tracking() -> Result<()> {
+        let dir = TempDir::new()?;
+        let (store, box_id) = CoucouStore::open(dir.path(), "pi3b-serial-003", None)?;
+        let mamie = DeviceIdentity::generate();
+        store.upsert_peer(
+            &mamie.signed_card("Mamie", DeviceKind::Phone),
+            PeerRole::Contact,
+            ContactColor::Ciel,
+            1_000,
+        )?;
+
+        // Default is false and persists across save_settings
+        let mut settings = store.get_settings()?;
+        assert!(!settings.wait_for_reply_before_next);
+        settings.wait_for_reply_before_next = true;
+        store.save_settings(&settings)?;
+        assert!(store.get_settings()?.wait_for_reply_before_next);
+
+        // No messages yet -> not blocked
+        assert!(!store.has_unanswered_outgoing(&mamie.node_id())?);
+
+        // Enqueue outgoing message -> blocked
+        let payload = crate::crypto::VoicePayload {
+            format_version: 1,
+            duration_ms: 1_500,
+            waveform_peaks: vec![10, 20],
+            audio_bytes: vec![1, 2, 3],
+        };
+        let env = VoiceEnvelope::seal(
+            &box_id,
+            mamie.node_id(),
+            mamie.x25519_public_bytes(),
+            Uuid::now_v7(),
+            1_000,
+            &payload,
+        )?;
+        store.enqueue_outbox(&env, &[10, 20])?;
+        assert!(store.has_unanswered_outgoing(&mamie.node_id())?);
+
+        // Retention janitor beyond 14 days preserves the latest unanswered outgoing row
+        let far_future = 1_000 + OUTBOX_EXPIRY_SECS + 86_400;
+        assert_eq!(store.run_retention_janitor(far_future)?, 0);
+        assert!(store.has_unanswered_outgoing(&mamie.node_id())?);
+
+        // Receiving an incoming reply (even before playback!) unlocks sending immediately
+        let reply_id = Uuid::now_v7();
+        store.store_inbox_message(reply_id, &mamie.node_id(), 1_200, &[5, 10], b"reply", 2_000)?;
+        assert!(!store.has_unanswered_outgoing(&mamie.node_id())?);
         Ok(())
     }
 }

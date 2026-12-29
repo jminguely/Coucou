@@ -5,6 +5,14 @@
 
 use coucou_core::{ble::SasColor, protocol::ContactColor};
 
+/// Sub-mode for `LedPattern::SettingsVoice` while a setup/settings announcement plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsVoiceKind {
+    BleBlue,
+    NfcPairing,
+    FactoryReset,
+}
+
 /// Semantic LED animations mapped onto the 12× WS2812B SPI ring at 50 Hz
 /// with automatic ~250 ms crossfade transitions between states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,11 +31,25 @@ pub enum LedPattern {
         color: ContactColor,
         secondary: Option<ContactColor>,
     },
+    /// Crystalline sparkle burst in sender's color(s) synced with `ChimeIncoming` before `UnreadPulse`.
+    IncomingSparkle {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+        progress_pct: u8,
+        level_pct: u8,
+    },
     /// NFC card placed / quick-reply halo (`reveal_pct`: 0..=100 radial opening from 12h -> 6h).
     CardSelected {
         color: ContactColor,
         secondary: Option<ContactColor>,
         reveal_pct: u8,
+    },
+    /// Radial reveal + voice-modulated halo synced with a contact's spoken name or fallback chime.
+    SpokenNamePulse {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+        progress_pct: u8,
+        level_pct: u8,
     },
     /// 4-second live uni/duotone color preview from parent app with smooth fade-out (`fade_pct`: 0..=100).
     ColorPreview {
@@ -45,8 +67,35 @@ pub enum LedPattern {
         secondary: Option<ContactColor>,
         level_pct: u8,
     },
-    /// Non-punitive warm-white gentle double-beat (Red without card, no message, unknown card).
+    /// Non-punitive warm-white gentle double-beat (legacy / generic soft feedback).
     SoftFeedback { progress_pct: u8 },
+    /// Warm-white gentle clockwise invitation sweep synced with `PoseUneCarte`.
+    PromptGuideCard { progress_pct: u8, level_pct: u8 },
+    /// Gentle warm-white + pearl questioning pendulum synced with `CarteInconnue`.
+    PromptUnknownCard { progress_pct: u8, level_pct: u8 },
+    /// Soft exhale blending contact color(s) + warm white synced with `PasDeMessage`.
+    PromptNoMessage {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+        progress_pct: u8,
+        level_pct: u8,
+    },
+    /// Calm hourglass/pendulum blending soft amber + contact color(s) synced with `AttendsReponse`.
+    PromptWaitReply {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+        progress_pct: u8,
+        level_pct: u8,
+    },
+    /// Distinct soft coral-amber diagnostic double-pulse synced with `MicroAbsent`.
+    PromptMicMissing { progress_pct: u8, level_pct: u8 },
+    /// Joyful radial celebration bloom + shimmer synced with `CarteAssociee` / `Connectee`.
+    SetupSuccess {
+        color: Option<ContactColor>,
+        secondary: Option<ContactColor>,
+        progress_pct: u8,
+        level_pct: u8,
+    },
     /// Subtle asynchronous twinkling blue breathing while awaiting BLE connection.
     BleOnboardingBlue,
     /// Visual 2-color SAS confirmation (6 LEDs + 6 LEDs) awaiting physical Green press.
@@ -60,20 +109,34 @@ pub enum LedPattern {
     FactoryResetHold { progress_leds: u8 },
     /// Pulsing red awaiting the exact `Red -> Green -> Green -> Red` sequence (`0..=4` matched).
     FactoryResetConfirm { matched_steps: u8 },
+    /// Settings / pairing / reset voice prompt modulation layered over the matching mode pattern.
+    SettingsVoice {
+        mode: SettingsVoiceKind,
+        color: Option<ContactColor>,
+        secondary: Option<ContactColor>,
+        level_pct: u8,
+    },
 }
 
-/// Pre-recorded French system voice prompts (zero robotic TTS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Embedded Nintendo DS melodic jingles & pre-recorded French system voice prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SystemPrompt {
+    ChimeStartup,
+    ChimeIncoming,
+    ChimeCardTap,
+    ChimeSpokenFallback,
+    ChimeStartTalk,
+    ChimeSent,
     PoseUneCarte,
+    CarteInconnue,
+    PasDeMessage,
+    AttendsReponse,
+    MicroAbsent,
     ModeReglageActive,
     PoseLaCartePourAssocier,
     CarteAssociee,
     Connectee,
-    PasDeMessage,
-    ChimeIncoming,
-    ChimeStartTalk,
-    ChimeSent,
+    ModeReinitialisation,
 }
 
 /// Abstracts the 12× WS2812B LED ring (SPI0 `GPIO 10` on Pi 3B, SwiftUI canvas on macOS).

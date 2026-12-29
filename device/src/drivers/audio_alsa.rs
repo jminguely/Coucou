@@ -258,6 +258,7 @@ pub struct LinuxAlsaAudio {
     playback_tx: std::sync::mpsc::Sender<PlaybackCmd>,
     playback_thread: Option<std::thread::JoinHandle<()>>,
     mic_status: Arc<Mutex<String>>,
+    last_start_talk_at: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "linux")]
@@ -318,6 +319,7 @@ impl LinuxAlsaAudio {
             playback_tx,
             playback_thread: Some(playback_thread),
             mic_status,
+            last_start_talk_at: None,
         }
     }
 
@@ -486,6 +488,17 @@ fn run_persistent_aplay_loop(
 #[cfg(target_os = "linux")]
 impl AudioHal for LinuxAlsaAudio {
     fn set_amp_shutdown(&mut self, shutdown: bool) {
+        if shutdown
+            && let Some(t0) = self.last_start_talk_at.take()
+        {
+            // Give the crisp ~105 ms DS start-talk pip time to finish playing through the speaker
+            // before muting GPIO 25 SD — strictly BEFORE start_recording() is ever called!
+            let elapsed = t0.elapsed();
+            let guard_window = std::time::Duration::from_millis(140);
+            if elapsed < guard_window {
+                std::thread::sleep(guard_window - elapsed);
+            }
+        }
         if let Some(pin) = self.amp_sd_pin.as_mut() {
             if shutdown {
                 pin.set_high();
@@ -604,9 +617,9 @@ impl AudioHal for LinuxAlsaAudio {
             self.capture_device = None;
             Vec::new()
         } else {
-            // Trim 240 ms start (90 ms start beep + ALSA buffer + mechanical press click)
+            // Trim 140 ms start (mechanical press click + ALSA startup transient; start pip finished before mute)
             // and 120 ms end (mechanical release click), with smooth 20 ms cosine fades.
-            let cleaned = trim_button_clicks(pcm, 5_760, 2_880);
+            let cleaned = trim_button_clicks(pcm, 3_360, 2_880);
             let secs = cleaned.len() as f32 / SAMPLE_RATE_HZ as f32;
             let peak = cleaned.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             println!(
@@ -623,13 +636,16 @@ impl AudioHal for LinuxAlsaAudio {
     }
 
     fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8) {
-        let pcm = synthesize_prompt_chime(prompt);
-        self.play_raw_pcm(&pcm, volume_pct);
+        if prompt == SystemPrompt::ChimeStartTalk {
+            self.last_start_talk_at = Some(std::time::Instant::now());
+        }
+        let pcm = crate::sound_pack::prompt_pcm(prompt);
+        self.play_raw_pcm(pcm, volume_pct);
     }
 
     fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], volume_pct: u8) {
-        let pcm = synthesize_notes(&[(587.33, 120), (880.0, 190)], 19_000.0);
-        self.play_raw_pcm(&pcm, volume_pct);
+        let pcm = crate::sound_pack::prompt_pcm(SystemPrompt::ChimeSpokenFallback);
+        self.play_raw_pcm(pcm, volume_pct);
     }
 
     fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
@@ -640,61 +656,6 @@ impl AudioHal for LinuxAlsaAudio {
 
     fn stop_playback(&mut self) {
         let _ = self.playback_tx.send(PlaybackCmd::FadeStop);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn synthesize_notes(notes: &[(f64, usize)], amplitude: f64) -> Vec<i16> {
-    let mut out = Vec::new();
-    let sr = f64::from(SAMPLE_RATE_HZ);
-    for &(freq_hz, dur_ms) in notes {
-        let len = (SAMPLE_RATE_HZ as usize * dur_ms) / 1000;
-        let attack_len = (SAMPLE_RATE_HZ as usize * 22) / 1000; // smooth 22 ms cosine attack
-        let release_len = (SAMPLE_RATE_HZ as usize * 35) / 1000; // smooth 35 ms cosine release
-        for i in 0..len {
-            let t = i as f64 / sr;
-            let attack = if i < attack_len {
-                0.5 * (1.0 - (std::f64::consts::PI * (i as f64) / (attack_len.max(1) as f64)).cos())
-            } else {
-                1.0
-            };
-            let release = if i + release_len >= len {
-                let rem = len - 1 - i;
-                0.5 * (1.0 - (std::f64::consts::PI * (rem as f64) / (release_len.max(1) as f64)).cos())
-            } else {
-                1.0
-            };
-            let decay = (1.0 - (i as f64 / len.max(1) as f64)).powf(1.2);
-            let sample = (2.0 * std::f64::consts::PI * freq_hz * t).sin()
-                * attack
-                * release
-                * decay
-                * amplitude;
-            out.push(sample as i16);
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "linux")]
-fn synthesize_prompt_chime(prompt: SystemPrompt) -> Vec<i16> {
-    match prompt {
-        // Balanced against voice RMS (~95% for incoming alert, ~70-85% for tactile feedback)
-        SystemPrompt::ChimeIncoming => synthesize_notes(&[(523.25, 140), (783.99, 220)], 24_000.0),
-        SystemPrompt::ChimeStartTalk => synthesize_notes(&[(880.0, 90)], 18_500.0),
-        SystemPrompt::ChimeSent => {
-            synthesize_notes(&[(523.25, 100), (659.25, 100), (783.99, 180)], 19_500.0)
-        }
-        SystemPrompt::CarteAssociee | SystemPrompt::Connectee => {
-            synthesize_notes(&[(659.25, 120), (1046.5, 200)], 21_500.0)
-        }
-        SystemPrompt::PoseUneCarte | SystemPrompt::PasDeMessage => {
-            // Warm wooden 2-note descending chime — clearly audible yet gentle
-            synthesize_notes(&[(392.0, 150), (329.63, 210)], 17_500.0)
-        }
-        SystemPrompt::ModeReglageActive | SystemPrompt::PoseLaCartePourAssocier => {
-            synthesize_notes(&[(440.0, 110), (554.37, 110), (659.25, 160)], 19_000.0)
-        }
     }
 }
 

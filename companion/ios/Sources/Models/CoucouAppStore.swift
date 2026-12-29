@@ -81,6 +81,7 @@ public struct ManagedCoucouBox: Identifiable, Sendable {
     public var quietEndHour: Int
     public var quietEndMinute: Int
     public var isQuietActive: Bool
+    public var waitForReplyBeforeNext: Bool = false
     public var simPort: Int?
     public var myPeerNodeIdHex: String?
     public var contacts: [FamilyContactItem]
@@ -387,6 +388,7 @@ public final class CoucouAppStore {
             managedBoxes[bIdx].quietStartMinute = Int(state.quietStartMin) % 60
             managedBoxes[bIdx].quietEndHour = Int(state.quietEndMin) / 60
             managedBoxes[bIdx].quietEndMinute = Int(state.quietEndMin) % 60
+            managedBoxes[bIdx].waitForReplyBeforeNext = state.waitForReplyBeforeNext
             managedBoxes[bIdx].isOnline = true
             managedBoxes[bIdx].contacts = state.contacts.map { c in
                 let existing = managedBoxes[bIdx].contacts.first(where: { $0.peerNodeIdHex == c.nodeIdHex })
@@ -459,6 +461,7 @@ public final class CoucouAppStore {
         let vol = UInt8(clamping: Int(box.maxVolumePct))
         let qStart = UInt16(box.quietStartHour * 60 + box.quietStartMinute)
         let qEnd = UInt16(box.quietEndHour * 60 + box.quietEndMinute)
+        let waitForReply = box.waitForReplyBeforeNext
         do {
             try await Task.detached {
                 try client.adminSetSettings(
@@ -466,7 +469,8 @@ public final class CoucouAppStore {
                     boxName: trimmed,
                     maxVolumePct: vol,
                     quietStartMin: qStart,
-                    quietEndMin: qEnd
+                    quietEndMin: qEnd,
+                    waitForReplyBeforeNext: waitForReply
                 )
             }.value
             managedBoxes[bIdx].isOnline = true
@@ -488,6 +492,7 @@ public final class CoucouAppStore {
         let vol = UInt8(clamping: Int(box.maxVolumePct))
         let qStart = UInt16(box.quietStartHour * 60 + box.quietStartMinute)
         let qEnd = UInt16(box.quietEndHour * 60 + box.quietEndMinute)
+        let waitForReply = box.waitForReplyBeforeNext
         let tzName = TimeZone.current.identifier
         _ = try? await Task.detached {
             try client.adminSetSettings(
@@ -495,7 +500,8 @@ public final class CoucouAppStore {
                 boxName: name,
                 maxVolumePct: vol,
                 quietStartMin: qStart,
-                quietEndMin: qEnd
+                quietEndMin: qEnd,
+                waitForReplyBeforeNext: waitForReply
             )
             try? client.adminSetTimezone(boxIrohAddrJson: addrJson, tzName: tzName)
         }.value

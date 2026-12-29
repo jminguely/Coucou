@@ -106,6 +106,10 @@ pub struct BoxSettings {
     /// Hard-capped at 40% to respect Pi 3B 5V/2.5A power budget.
     pub active_led_pct: u8,
     pub quiet_led_pct: u8,
+    /// When true, blocks sending a second consecutive voice message to any contact
+    /// until that contact sends a reply back (applies to both phones and boxes).
+    #[serde(default)]
+    pub wait_for_reply_before_next: bool,
 }
 
 impl Default for BoxSettings {
@@ -117,6 +121,7 @@ impl Default for BoxSettings {
             quiet_end_min: 7 * 60 + 30,
             active_led_pct: 35,
             quiet_led_pct: 8,
+            wait_for_reply_before_next: false,
         }
     }
 }

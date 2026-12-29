@@ -17,7 +17,9 @@ use coucou_core::{
     transport::{CoucouNode, TransportMode},
 };
 use coucou_device::{
-    hal::{AudioHal, BleHal, ClockHal, LedPattern, LedRingHal, SystemPrompt},
+    drivers::ws2812_spi::{LedRingAnimator, NUM_LEDS},
+    hal::{AudioHal, BleHal, ClockHal, LedPattern, LedRingHal, SettingsVoiceKind, SystemPrompt},
+    sound_pack::prompt_pcm,
     state_machine::{BoxEvent, BoxState, CoucouBoxController},
 };
 use iroh::EndpointAddr;
@@ -238,6 +240,16 @@ pub struct FfiLedVisualState {
     pub sas_left: Option<FfiSasColor>,
     pub sas_right: Option<FfiSasColor>,
     pub brightness_pct: u8,
+    /// Exact 12 RGB LED pixels (`0x00RRGGBB`) rendered by Rust `ws2812_spi::LedRingAnimator`.
+    pub pixels_rgb: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAudioClip {
+    pub sample_rate_hz: u32,
+    pub pcm_i16: Vec<i16>,
+    pub volume_pct: u8,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -266,6 +278,7 @@ pub struct FfiBoxSnapshot {
     pub nfc_pairing_peer_name: Option<String>,
     pub amp_shutdown: bool,
     pub is_recording: bool,
+    pub wait_for_reply_before_next: bool,
     pub unread_count: u32,
     pub outbox_count: u32,
     pub last_prompt: Option<String>,
@@ -281,6 +294,8 @@ pub struct FfiBoxSnapshot {
 struct SimLedRing {
     pattern: LedPattern,
     brightness_pct: u8,
+    animator: LedRingAnimator,
+    last_pixels: [[u8; 3]; NUM_LEDS],
 }
 
 impl Default for SimLedRing {
@@ -288,6 +303,8 @@ impl Default for SimLedRing {
         Self {
             pattern: LedPattern::Off,
             brightness_pct: 35,
+            animator: LedRingAnimator::new(),
+            last_pixels: [[0u8; 3]; NUM_LEDS],
         }
     }
 }
@@ -296,6 +313,7 @@ impl LedRingHal for SimLedRing {
     fn show(&mut self, pattern: LedPattern, brightness_pct: u8) {
         self.pattern = pattern;
         self.brightness_pct = brightness_pct;
+        self.last_pixels = self.animator.render_next(pattern);
     }
 }
 
@@ -306,6 +324,7 @@ struct SimAudio {
     pending_recorded_pcm: Vec<i16>,
     last_played_pcm: Option<Vec<i16>>,
     last_prompt: Option<SystemPrompt>,
+    pending_clips: Vec<FfiAudioClip>,
 }
 
 impl AudioHal for SimAudio {
@@ -329,17 +348,46 @@ impl AudioHal for SimAudio {
         }
     }
 
-    fn play_prompt(&mut self, prompt: SystemPrompt, _volume_pct: u8) {
+    fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8) {
         self.last_prompt = Some(prompt);
+        let pcm = prompt_pcm(prompt);
+        if !pcm.is_empty() {
+            self.pending_clips.push(FfiAudioClip {
+                sample_rate_hz: SAMPLE_RATE_HZ,
+                pcm_i16: pcm.to_vec(),
+                volume_pct,
+                label: format!("{prompt:?}"),
+            });
+        }
     }
 
-    fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], _volume_pct: u8) {}
+    fn play_spoken_name(&mut self, _peer_node_id: &[u8; 32], volume_pct: u8) {
+        let pcm = prompt_pcm(SystemPrompt::ChimeSpokenFallback);
+        if !pcm.is_empty() {
+            self.pending_clips.push(FfiAudioClip {
+                sample_rate_hz: SAMPLE_RATE_HZ,
+                pcm_i16: pcm.to_vec(),
+                volume_pct,
+                label: "ChimeSpokenFallback".into(),
+            });
+        }
+    }
 
-    fn play_voice_pcm(&mut self, pcm: &[i16], _volume_pct: u8) {
+    fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
         self.last_played_pcm = Some(pcm.to_vec());
+        if !pcm.is_empty() {
+            self.pending_clips.push(FfiAudioClip {
+                sample_rate_hz: SAMPLE_RATE_HZ,
+                pcm_i16: pcm.to_vec(),
+                volume_pct,
+                label: "VoicePCM".into(),
+            });
+        }
     }
 
-    fn stop_playback(&mut self) {}
+    fn stop_playback(&mut self) {
+        self.pending_clips.clear();
+    }
 }
 
 #[derive(Default)]
@@ -561,6 +609,14 @@ impl CoucouBoxSimulator {
             _ => (false, None),
         };
 
+        let pixels_rgb = guard
+            .controller
+            .leds()
+            .last_pixels
+            .iter()
+            .map(|&[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+            .collect();
+
         Ok(FfiBoxSnapshot {
             box_name: settings.box_name,
             ble_name: guard.ble_name.clone(),
@@ -576,6 +632,7 @@ impl CoucouBoxSimulator {
                 sas_left: sas_left.map(Into::into),
                 sas_right: sas_right.map(Into::into),
                 brightness_pct: guard.controller.leds().brightness_pct,
+                pixels_rgb,
             },
             wifi_online: guard.wifi_online,
             wifi_ssid: guard.wifi_ssid.clone(),
@@ -585,6 +642,7 @@ impl CoucouBoxSimulator {
             nfc_pairing_peer_name,
             amp_shutdown: guard.controller.audio().amp_shutdown,
             is_recording: guard.controller.audio().recording,
+            wait_for_reply_before_next: settings.wait_for_reply_before_next,
             unread_count: st.list_unread_inbox(None)?.len() as u32,
             outbox_count: st.pending_outbox_count()?,
             last_prompt: guard
@@ -596,6 +654,28 @@ impl CoucouBoxSimulator {
             nfc_cards: cards,
             recent_logs: guard.logs.clone(),
         })
+    }
+
+    /// Drains queued Nintendo DS jingles, French voice prompts, and voice playback clips
+    /// generated by the simulated box so `CoucouSimulator.app` plays the exact real audio.
+    pub fn drain_pending_audio(&self) -> Result<Vec<FfiAudioClip>, FfiError> {
+        let mut guard = lock_inner(&self.inner)?;
+        let clips = std::mem::take(&mut guard.controller.audio_mut().pending_clips);
+        Ok(clips)
+    }
+
+    /// Toggles the `wait_for_reply_before_next` rule directly from the macOS Simulator UI.
+    pub fn set_wait_for_reply_before_next(&self, enabled: bool) -> Result<(), FfiError> {
+        let mut guard = lock_inner(&self.inner)?;
+        let mut s = guard.controller.store().get_settings()?;
+        s.wait_for_reply_before_next = enabled;
+        guard.controller.store().save_settings(&s)?;
+        guard.controller.invalidate_settings_cache();
+        guard.push_log(format!(
+            "Option « 1 message avant réponse » : {}",
+            if enabled { "activée" } else { "désactivée" }
+        ));
+        Ok(())
     }
 
     pub fn place_nfc_card(&self, uid: String) -> Result<(), FfiError> {
@@ -1329,6 +1409,8 @@ fn dispatch_sim_http(
                 max_volume_pct: u8,
                 quiet_start_min: u16,
                 quiet_end_min: u16,
+                #[serde(default)]
+                wait_for_reply_before_next: Option<bool>,
             }
             let Ok(req) = serde_json::from_slice::<SettingsReq>(body) else {
                 return (400, r#"{"error":"invalid settings"}"#.into());
@@ -1338,14 +1420,19 @@ fn dispatch_sim_http(
                 s.max_volume_pct = req.max_volume_pct;
                 s.quiet_start_min = req.quiet_start_min;
                 s.quiet_end_min = req.quiet_end_min;
+                if let Some(wait) = req.wait_for_reply_before_next {
+                    s.wait_for_reply_before_next = wait;
+                }
                 let _ = guard.controller.store().save_settings(&s);
+                guard.controller.invalidate_settings_cache();
                 guard.push_log(format!(
-                    "Réglages boîte mis à jour : volume max {} %, heures calmes {:02}:{:02}–{:02}:{:02}",
+                    "Réglages boîte mis à jour : volume max {} %, heures calmes {:02}:{:02}–{:02}:{:02}, 1 msg avant réponse={}",
                     s.max_volume_pct,
                     s.quiet_start_min / 60,
                     s.quiet_start_min % 60,
                     s.quiet_end_min / 60,
-                    s.quiet_end_min % 60
+                    s.quiet_end_min % 60,
+                    s.wait_for_reply_before_next
                 ));
             }
             (200, r#"{"ok":true}"#.into())
@@ -1896,6 +1983,7 @@ impl CoucouCompanionClient {
                 max_volume_pct: settings.max_volume_pct,
                 quiet_start_min: settings.quiet_start_min,
                 quiet_end_min: settings.quiet_end_min,
+                wait_for_reply_before_next: settings.wait_for_reply_before_next,
                 unread_count,
                 contacts: contacts
                     .into_iter()
@@ -1925,6 +2013,7 @@ impl CoucouCompanionClient {
         max_volume_pct: u8,
         quiet_start_min: u16,
         quiet_end_min: u16,
+        wait_for_reply_before_next: bool,
     ) -> Result<(), FfiError> {
         let addr: EndpointAddr = serde_json::from_str(&box_iroh_addr_json).map_err(|e| {
             FfiError::Protocol {
@@ -1936,6 +2025,7 @@ impl CoucouCompanionClient {
             max_volume_pct,
             quiet_start_min,
             quiet_end_min,
+            wait_for_reply_before_next,
             ..BoxSettings::default()
         }
         .sanitized();
@@ -2298,6 +2388,7 @@ pub struct FfiAdminBoxState {
     pub max_volume_pct: u8,
     pub quiet_start_min: u16,
     pub quiet_end_min: u16,
+    pub wait_for_reply_before_next: bool,
     pub unread_count: u32,
     pub contacts: Vec<FfiAdminContactInfo>,
 }
@@ -2643,9 +2734,15 @@ fn led_pattern_meta(
         LedPattern::UnreadPulse { color, secondary } => {
             ("unread_pulse".into(), Some(color), secondary, None, None)
         }
+        LedPattern::IncomingSparkle {
+            color, secondary, ..
+        } => ("incoming_sparkle".into(), Some(color), secondary, None, None),
         LedPattern::CardSelected {
             color, secondary, ..
         } => ("card_selected".into(), Some(color), secondary, None, None),
+        LedPattern::SpokenNamePulse {
+            color, secondary, ..
+        } => ("spoken_name_pulse".into(), Some(color), secondary, None, None),
         LedPattern::ColorPreview {
             color, secondary, ..
         } => ("color_preview".into(), Some(color), secondary, None, None),
@@ -2655,6 +2752,22 @@ fn led_pattern_meta(
             color, secondary, ..
         } => ("playing_green".into(), Some(color), secondary, None, None),
         LedPattern::SoftFeedback { .. } => ("soft_feedback".into(), None, None, None, None),
+        LedPattern::PromptGuideCard { .. } => ("prompt_guide_card".into(), None, None, None, None),
+        LedPattern::PromptUnknownCard { .. } => {
+            ("prompt_unknown_card".into(), None, None, None, None)
+        }
+        LedPattern::PromptNoMessage {
+            color, secondary, ..
+        } => ("prompt_no_message".into(), Some(color), secondary, None, None),
+        LedPattern::PromptWaitReply {
+            color, secondary, ..
+        } => ("prompt_wait_reply".into(), Some(color), secondary, None, None),
+        LedPattern::PromptMicMissing { .. } => {
+            ("prompt_mic_missing".into(), None, None, None, None)
+        }
+        LedPattern::SetupSuccess {
+            color, secondary, ..
+        } => ("setup_success".into(), color, secondary, None, None),
         LedPattern::BleOnboardingBlue => ("ble_blue".into(), None, None, None, None),
         LedPattern::BleConfirmDuo { left, right } => {
             ("ble_confirm_duo".into(), None, None, Some(left), Some(right))
@@ -2665,6 +2778,19 @@ fn led_pattern_meta(
         LedPattern::FactoryResetHold { .. } => ("factory_reset_hold".into(), None, None, None, None),
         LedPattern::FactoryResetConfirm { .. } => {
             ("factory_reset_confirm".into(), None, None, None, None)
+        }
+        LedPattern::SettingsVoice {
+            mode,
+            color,
+            secondary,
+            ..
+        } => {
+            let name = match mode {
+                SettingsVoiceKind::BleBlue => "settings_voice_ble",
+                SettingsVoiceKind::NfcPairing => "settings_voice_nfc",
+                SettingsVoiceKind::FactoryReset => "settings_voice_reset",
+            };
+            (name.into(), color, secondary, None, None)
         }
     }
 }

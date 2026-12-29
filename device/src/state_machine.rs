@@ -13,8 +13,8 @@
 
 use coucou_core::{
     audio::{
-        MAX_VOICE_DURATION_MS, MIN_VOICE_DURATION_MS, decode_audio_pcm_v1, encode_audio_pcm_v1,
-        extract_waveform_peaks, normalize_pcm_i16,
+        MAX_VOICE_DURATION_MS, MIN_VOICE_DURATION_MS, SAMPLE_RATE_HZ, decode_audio_pcm_v1,
+        encode_audio_pcm_v1, extract_waveform_peaks, normalize_pcm_i16,
     },
     ble::SasColor,
     crypto::{DeviceIdentity, VoiceEnvelope, VoicePayload},
@@ -23,7 +23,10 @@ use coucou_core::{
 };
 use uuid::Uuid;
 
-use crate::hal::{AudioHal, BleHal, ClockHal, LedPattern, LedRingHal, SystemPrompt};
+use crate::hal::{
+    AudioHal, BleHal, ClockHal, LedPattern, LedRingHal, SettingsVoiceKind, SystemPrompt,
+};
+use crate::sound_pack::{prompt_duration_ms, prompt_pcm, prompt_waveform_peaks};
 
 pub const NFC_GRACE_MS: u64 = 20_000;
 pub const QUICK_REPLY_MS: u64 = 15_000;
@@ -33,14 +36,12 @@ pub const BLE_CONFIRM_TIMEOUT_MS: u64 = 30_000;
 pub const NFC_PAIRING_TIMEOUT_MS: u64 = 30_000;
 pub const COLOR_PREVIEW_SOLID_MS: u64 = 2_500;
 pub const COLOR_PREVIEW_TOTAL_MS: u64 = 4_000;
-pub const SENT_CONFIRM_MS: u64 = 1_600;
-pub const STARTUP_ANIM_MS: u64 = 2_200;
-pub const CARD_REVEAL_MS: u64 = 450;
-pub const SOFT_FEEDBACK_MS: u64 = 1_200;
 pub const RECORDING_NEAR_LIMIT_WINDOW_MS: u64 = 5_000;
 pub const FACTORY_RESET_GAUGE_START_MS: u64 = 6_000;
 pub const FACTORY_RESET_HOLD_MS: u64 = 15_000;
 pub const FACTORY_RESET_CONFIRM_TIMEOUT_MS: u64 = 15_000;
+/// Maximum audio volume cap during configured quiet hours (for messages, jingles, and prompts).
+pub const QUIET_MAX_VOLUME_PCT: u8 = 45;
 
 /// Exact 4-press sequence after the 15 s Red+Green hold (`true` = Red, `false` = Green).
 const FACTORY_RESET_SEQUENCE_IS_RED: [bool; 4] = [true, false, false, true];
@@ -137,6 +138,125 @@ struct ActivePlayback {
     peaks: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptAnimKind {
+    Startup,
+    IncomingSparkle {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    SpokenNamePulse {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    SentConfirm,
+    PromptGuideCard,
+    PromptUnknownCard,
+    PromptNoMessage {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    PromptWaitReply {
+        color: ContactColor,
+        secondary: Option<ContactColor>,
+    },
+    PromptMicMissing,
+    SetupSuccess {
+        color: Option<ContactColor>,
+        secondary: Option<ContactColor>,
+    },
+    SettingsVoice {
+        mode: SettingsVoiceKind,
+        color: Option<ContactColor>,
+        secondary: Option<ContactColor>,
+    },
+}
+
+impl PromptAnimKind {
+    fn to_pattern(self, progress_pct: u8, level_pct: u8) -> LedPattern {
+        match self {
+            Self::Startup => LedPattern::Startup { progress_pct },
+            Self::IncomingSparkle { color, secondary } => LedPattern::IncomingSparkle {
+                color,
+                secondary,
+                progress_pct,
+                level_pct,
+            },
+            Self::SpokenNamePulse { color, secondary } => LedPattern::SpokenNamePulse {
+                color,
+                secondary,
+                progress_pct,
+                level_pct,
+            },
+            Self::SentConfirm => LedPattern::SentConfirm { progress_pct },
+            Self::PromptGuideCard => LedPattern::PromptGuideCard {
+                progress_pct,
+                level_pct,
+            },
+            Self::PromptUnknownCard => LedPattern::PromptUnknownCard {
+                progress_pct,
+                level_pct,
+            },
+            Self::PromptNoMessage { color, secondary } => LedPattern::PromptNoMessage {
+                color,
+                secondary,
+                progress_pct,
+                level_pct,
+            },
+            Self::PromptWaitReply { color, secondary } => LedPattern::PromptWaitReply {
+                color,
+                secondary,
+                progress_pct,
+                level_pct,
+            },
+            Self::PromptMicMissing => LedPattern::PromptMicMissing {
+                progress_pct,
+                level_pct,
+            },
+            Self::SetupSuccess { color, secondary } => LedPattern::SetupSuccess {
+                color,
+                secondary,
+                progress_pct,
+                level_pct,
+            },
+            Self::SettingsVoice {
+                mode,
+                color,
+                secondary,
+            } => LedPattern::SettingsVoice {
+                mode,
+                color,
+                secondary,
+                level_pct,
+            },
+        }
+    }
+}
+
+struct ActivePromptAnim {
+    kind: PromptAnimKind,
+    started_at_ms: u64,
+    duration_ms: u64,
+    peaks: Vec<u8>,
+}
+
+impl ActivePromptAnim {
+    fn level_at(&self, elapsed_ms: u64) -> u8 {
+        if self.peaks.is_empty() {
+            return 75;
+        }
+        let idx = ((elapsed_ms as usize) * self.peaks.len()) / (self.duration_ms.max(1) as usize);
+        let peak = self.peaks[idx.min(self.peaks.len() - 1)];
+        ((u16::from(peak) * 100) / 255) as u8
+    }
+
+    fn pattern_at(&self, elapsed_ms: u64) -> LedPattern {
+        let progress_pct = ((elapsed_ms * 100) / self.duration_ms.max(1)).min(100) as u8;
+        let level_pct = self.level_at(elapsed_ms);
+        self.kind.to_pattern(progress_pct, level_pct)
+    }
+}
+
 pub struct CoucouBoxController<L, A, B, C> {
     identity: DeviceIdentity,
     store: CoucouStore,
@@ -150,11 +270,8 @@ pub struct CoucouBoxController<L, A, B, C> {
     green_down: bool,
     combo_started_at_ms: Option<u64>,
     ble_triggered_in_combo: bool,
-    startup_started_at_ms: Option<u64>,
-    card_reveal_started_at_ms: Option<u64>,
     color_preview: Option<(ContactColor, Option<ContactColor>, u64)>,
-    sent_confirm_started_at_ms: Option<u64>,
-    soft_feedback_started_at_ms: Option<u64>,
+    active_prompt_anim: Option<ActivePromptAnim>,
     active_playback: Option<ActivePlayback>,
     /// Live unread sender colors for idle unread indicator.
     cached_unread_colors: Option<(ContactColor, Option<ContactColor>)>,
@@ -170,7 +287,7 @@ pub struct CoucouBoxController<L, A, B, C> {
 
 impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, A, B, C> {
     /// Boots the box cleanly into `BoxState::Idle` with BLE strictly OFF (even before first setup).
-    /// Plays a warm golden startup wave during daytime (stays pitch-dark during quiet hours!).
+    /// Plays the warm Nintendo DS startup chime + golden wave during daytime (silent & pitch-dark at night!).
     pub fn new(
         identity: DeviceIdentity,
         store: CoucouStore,
@@ -195,11 +312,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             green_down: false,
             combo_started_at_ms: None,
             ble_triggered_in_combo: false,
-            startup_started_at_ms: if is_quiet { None } else { Some(boot_ms) },
-            card_reveal_started_at_ms: None,
             color_preview: None,
-            sent_confirm_started_at_ms: None,
-            soft_feedback_started_at_ms: None,
+            active_prompt_anim: None,
             active_playback: None,
             cached_unread_colors: None,
             last_unread_check_ms: 0,
@@ -213,8 +327,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             ctrl.leds.show(LedPattern::IdleSleep, 0);
         } else {
             let brightness = ctrl.effective_led_brightness(&settings);
-            ctrl.leds
-                .show(LedPattern::Startup { progress_pct: 0 }, brightness);
+            ctrl.trigger_prompt_with_anim(
+                SystemPrompt::ChimeStartup,
+                PromptAnimKind::Startup,
+                boot_ms,
+                &settings,
+                brightness,
+            );
         }
         Ok(ctrl)
     }
@@ -308,7 +427,6 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::IncomingVoiceArrived { sender_id, color } => {
-                self.startup_started_at_ms = None;
                 let secondary = self
                     .store
                     .get_peer(&sender_id)
@@ -324,16 +442,19 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 match self.state {
                     BoxState::Idle | BoxState::CardSelected { .. } | BoxState::QuickReplyWindow { .. } => {
                         if self.active_playback.is_none() {
-                            self.sent_confirm_started_at_ms = None;
-                            self.soft_feedback_started_at_ms = None;
                             self.live_unread_alert = Some((sender_id, color, secondary));
                             self.pending_live_chime = false;
                             if !is_quiet {
-                                self.audio
-                                    .play_prompt(SystemPrompt::ChimeIncoming, settings.max_volume_pct);
-                                self.leds
-                                    .show(LedPattern::UnreadPulse { color, secondary }, brightness);
-                            } else if matches!(self.state, BoxState::Idle) {
+                                self.trigger_prompt_with_anim(
+                                    SystemPrompt::ChimeIncoming,
+                                    PromptAnimKind::IncomingSparkle { color, secondary },
+                                    now,
+                                    &settings,
+                                    brightness,
+                                );
+                            } else if matches!(self.state, BoxState::Idle)
+                                && self.active_prompt_anim.is_none()
+                            {
                                 self.leds.show(LedPattern::IdleSleep, 0);
                             }
                         } else {
@@ -353,7 +474,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 color,
                 secondary_color,
             } => {
-                self.startup_started_at_ms = None;
+                self.active_prompt_anim = None;
                 if matches!(self.state, BoxState::Idle | BoxState::CardSelected { .. }) {
                     let sec = secondary_color.filter(|&c| c != color);
                     self.color_preview = Some((color, sec, now));
@@ -371,16 +492,17 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             BoxEvent::BlePairingRequested { left, right } => {
                 if let BoxState::BleOnboarding { started_at_ms } = self.state {
                     self.color_preview = None;
+                    self.active_prompt_anim = None;
                     self.state = BoxState::BleAwaitingConfirm {
                         started_at_ms: now,
                         ble_started_at_ms: started_at_ms,
                         left,
                         right,
                     };
+                    let vol = self.effective_prompt_volume(&settings);
                     self.leds
                         .show(LedPattern::BleConfirmDuo { left, right }, brightness);
-                    self.audio
-                        .play_prompt(SystemPrompt::ChimeIncoming, settings.max_volume_pct);
+                    self.audio.play_prompt(SystemPrompt::ChimeIncoming, vol);
                 }
             }
 
@@ -397,28 +519,29 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     secondary_color: sec,
                     started_at_ms: now,
                 };
-                self.leds.show(
-                    LedPattern::NfcPairingPulse {
-                        color,
+                self.trigger_prompt_with_anim(
+                    SystemPrompt::PoseLaCartePourAssocier,
+                    PromptAnimKind::SettingsVoice {
+                        mode: SettingsVoiceKind::NfcPairing,
+                        color: Some(color),
                         secondary: sec,
                     },
+                    now,
+                    &settings,
                     brightness,
                 );
-                self.audio
-                    .play_prompt(SystemPrompt::PoseLaCartePourAssocier, settings.max_volume_pct);
             }
 
             BoxEvent::AdminCancelNfcPairing => {
                 if matches!(self.state, BoxState::NfcPairingMode { .. }) {
+                    self.active_prompt_anim = None;
                     self.state = BoxState::Idle;
                     self.refresh_idle_leds();
                 }
             }
 
             BoxEvent::NfcCardPresent { uid } => {
-                self.startup_started_at_ms = None;
                 self.color_preview = None;
-                self.soft_feedback_started_at_ms = None;
 
                 // NFC pairing mode captures the card UID and binds it 1-to-1.
                 if let BoxState::NfcPairingMode {
@@ -430,20 +553,34 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 {
                     self.store
                         .assign_nfc_card(&uid, &peer_node_id, self.clock.now_utc_secs())?;
-                    self.leds.show(
-                        LedPattern::CardSelected {
-                            color,
-                            secondary: secondary_color,
-                            reveal_pct: 100,
-                        },
-                        brightness,
-                    );
-                    self.audio
-                        .play_prompt(SystemPrompt::CarteAssociee, settings.max_volume_pct);
-                    self.audio
-                        .play_spoken_name(&peer_node_id, settings.max_volume_pct);
+                    let vol = self.effective_prompt_volume(&settings);
+                    let kind = PromptAnimKind::SetupSuccess {
+                        color: Some(color),
+                        secondary: secondary_color,
+                    };
+                    if let Ok(Some(raw)) = self.store.read_spoken_label(&peer_node_id)
+                        && let Some(label_pcm) = decode_audio_pcm_v1(&raw)
+                        && !label_pcm.is_empty()
+                    {
+                        let base = prompt_pcm(SystemPrompt::CarteAssociee);
+                        let pause_samples = (SAMPLE_RATE_HZ as usize * 180) / 1000;
+                        let mut combined =
+                            Vec::with_capacity(base.len() + pause_samples + label_pcm.len());
+                        combined.extend_from_slice(base);
+                        combined.resize(base.len() + pause_samples, 0);
+                        combined.extend_from_slice(&label_pcm);
+                        self.audio.play_voice_pcm(&combined, vol);
+                        self.start_custom_prompt_anim(kind, &combined, now, brightness);
+                    } else {
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::CarteAssociee,
+                            kind,
+                            now,
+                            &settings,
+                            brightness,
+                        );
+                    }
                     self.state = BoxState::Idle;
-                    self.refresh_idle_leds();
                     actions.push(BoxAction::NfcCardPaired {
                         card_uid: uid,
                         peer_node_id,
@@ -468,7 +605,6 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         BoxState::CardSelected { peer_node_id, .. } if peer_node_id == peer.node_id
                     );
                     self.active_playback = None;
-                    self.sent_confirm_started_at_ms = None;
                     self.live_unread_alert = None;
                     self.pending_live_chime = false;
                     self.state = BoxState::CardSelected {
@@ -479,25 +615,36 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         removed_at_ms: None,
                     };
                     if !already_selected {
-                        self.card_reveal_started_at_ms = Some(now);
-                        self.leds.show(
-                            LedPattern::CardSelected {
-                                color: peer.color,
-                                secondary: peer.secondary_color,
-                                reveal_pct: 15,
-                            },
-                            brightness,
-                        );
+                        let vol = self.effective_prompt_volume(&settings);
+                        let kind = PromptAnimKind::SpokenNamePulse {
+                            color: peer.color,
+                            secondary: peer.secondary_color,
+                        };
                         if let Ok(Some(raw)) = self.store.read_spoken_label(&peer.node_id)
-                            && let Some(pcm) = decode_audio_pcm_v1(&raw)
-                            && !pcm.is_empty()
+                            && let Some(label_pcm) = decode_audio_pcm_v1(&raw)
+                            && !label_pcm.is_empty()
                         {
-                            self.audio.play_voice_pcm(&pcm, settings.max_volume_pct);
+                            // Play light glassy DS card tap right before the contact's spoken name.
+                            let tap = prompt_pcm(SystemPrompt::ChimeCardTap);
+                            let pause_samples = (SAMPLE_RATE_HZ as usize * 70) / 1000;
+                            let mut combined =
+                                Vec::with_capacity(tap.len() + pause_samples + label_pcm.len());
+                            combined.extend_from_slice(tap);
+                            combined.resize(tap.len() + pause_samples, 0);
+                            combined.extend_from_slice(&label_pcm);
+                            self.audio.play_voice_pcm(&combined, vol);
+                            self.start_custom_prompt_anim(kind, &combined, now, brightness);
                         } else {
-                            self.audio
-                                .play_spoken_name(&peer.node_id, settings.max_volume_pct);
+                            self.audio.play_spoken_name(&peer.node_id, vol);
+                            self.start_prompt_anim_from_asset(
+                                SystemPrompt::ChimeSpokenFallback,
+                                kind,
+                                now,
+                                brightness,
+                            );
                         }
                     } else {
+                        self.active_prompt_anim = None;
                         self.leds.show(
                             LedPattern::CardSelected {
                                 color: peer.color,
@@ -508,18 +655,20 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         );
                     }
                 } else {
-                    // Unassigned / blank NFC card: gentle warm-white double-beat + prompt once.
+                    // Unassigned / blank NFC card: questioning pearl/white sway + FR prompt once.
                     let already_unknown = matches!(
                         &self.state,
                         BoxState::UnknownCard { uid: prev } if prev == &uid
                     );
                     if !already_unknown {
                         self.state = BoxState::UnknownCard { uid };
-                        self.soft_feedback_started_at_ms = Some(now);
-                        self.leds
-                            .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
-                        self.audio
-                            .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::CarteInconnue,
+                            PromptAnimKind::PromptUnknownCard,
+                            now,
+                            &settings,
+                            brightness,
+                        );
                     }
                 }
             }
@@ -537,6 +686,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     }
                     BoxState::UnknownCard { .. } => {
                         self.state = BoxState::Idle;
+                        self.active_prompt_anim = None;
                         self.refresh_idle_leds();
                     }
                     _ => {}
@@ -544,7 +694,6 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::RedPressed => {
-                self.startup_started_at_ms = None;
                 self.color_preview = None;
                 self.red_down = true;
 
@@ -556,7 +705,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 } = self.state
                 {
                     if !awaiting_release {
-                        self.handle_factory_reset_press(true, step, &settings, brightness, &mut actions);
+                        self.handle_factory_reset_press(
+                            true,
+                            step,
+                            &settings,
+                            brightness,
+                            &mut actions,
+                        );
                     }
                     return Ok(actions);
                 }
@@ -571,6 +726,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     ble_started_at_ms, ..
                 } = self.state
                 {
+                    self.active_prompt_anim = None;
                     self.state = BoxState::BleOnboarding {
                         started_at_ms: ble_started_at_ms,
                     };
@@ -592,21 +748,49 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         secondary_color,
                         ..
                     } => {
-                        self.begin_recording(
-                            peer_node_id,
-                            color,
-                            secondary_color,
+                        if settings.wait_for_reply_before_next
+                            && self.store.has_unanswered_outgoing(&peer_node_id)?
+                        {
+                            self.active_playback = None;
+                            self.audio.stop_playback();
+                            self.trigger_prompt_with_anim(
+                                SystemPrompt::AttendsReponse,
+                                PromptAnimKind::PromptWaitReply {
+                                    color,
+                                    secondary: secondary_color,
+                                },
+                                now,
+                                &settings,
+                                brightness,
+                            );
+                        } else {
+                            self.begin_recording(
+                                peer_node_id,
+                                color,
+                                secondary_color,
+                                now,
+                                &settings,
+                                brightness,
+                            );
+                        }
+                    }
+                    BoxState::Idle => {
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::PoseUneCarte,
+                            PromptAnimKind::PromptGuideCard,
                             now,
                             &settings,
                             brightness,
                         );
                     }
-                    BoxState::Idle | BoxState::UnknownCard { .. } => {
-                        self.soft_feedback_started_at_ms = Some(now);
-                        self.leds
-                            .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
-                        self.audio
-                            .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+                    BoxState::UnknownCard { .. } => {
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::CarteInconnue,
+                            PromptAnimKind::PromptUnknownCard,
+                            now,
+                            &settings,
+                            brightness,
+                        );
                     }
                     _ => {}
                 }
@@ -639,7 +823,6 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             }
 
             BoxEvent::GreenPressed => {
-                self.startup_started_at_ms = None;
                 self.color_preview = None;
                 self.green_down = true;
 
@@ -651,7 +834,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 } = self.state
                 {
                     if !awaiting_release {
-                        self.handle_factory_reset_press(false, step, &settings, brightness, &mut actions);
+                        self.handle_factory_reset_press(
+                            false,
+                            step,
+                            &settings,
+                            brightness,
+                            &mut actions,
+                        );
                     }
                     return Ok(actions);
                 }
@@ -669,38 +858,79 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     self.state = BoxState::BleOnboarding {
                         started_at_ms: ble_started_at_ms,
                     };
-                    self.leds
-                        .show(LedPattern::SentConfirm { progress_pct: 40 }, brightness);
-                    self.audio
-                        .play_prompt(SystemPrompt::Connectee, settings.max_volume_pct);
+                    self.trigger_prompt_with_anim(
+                        SystemPrompt::Connectee,
+                        PromptAnimKind::SetupSuccess {
+                            color: None,
+                            secondary: None,
+                        },
+                        now,
+                        &settings,
+                        brightness,
+                    );
                     actions.push(BoxAction::BlePairingConfirmed);
                     return Ok(actions);
                 }
 
                 if matches!(self.state, BoxState::UnknownCard { .. }) {
-                    self.soft_feedback_started_at_ms = Some(now);
-                    self.leds
-                        .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
-                    self.audio
-                        .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+                    self.trigger_prompt_with_anim(
+                        SystemPrompt::CarteInconnue,
+                        PromptAnimKind::PromptUnknownCard,
+                        now,
+                        &settings,
+                        brightness,
+                    );
                     return Ok(actions);
                 }
 
-                let peer_filter = if let Some((alert_sender, _, _)) = self.live_unread_alert {
-                    Some(alert_sender)
-                } else {
-                    match self.state {
-                        BoxState::CardSelected { peer_node_id, .. } => Some(peer_node_id),
-                        _ => None,
+                match self.state {
+                    BoxState::Idle => {
+                        // Without a card placed: play next unread message, or do NOTHING at all
+                        // (zero sound, zero LED change, no replay of old read messages).
+                        let peer_filter = self.live_unread_alert.map(|(sender, _, _)| sender);
+                        if let Some(action) =
+                            self.play_unread_only(peer_filter, now, &settings, brightness)?
+                        {
+                            actions.push(action);
+                        }
                     }
-                };
-                if matches!(
-                    self.state,
-                    BoxState::Idle | BoxState::CardSelected { .. } | BoxState::QuickReplyWindow { .. }
-                ) && let Some(action) =
-                    self.play_next_or_latest(peer_filter, now, &settings, brightness)?
-                {
-                    actions.push(action);
+                    BoxState::QuickReplyWindow { reply_peer_id, .. } => {
+                        // Quick-reply window (15 s): play unread first (live alert or any unread),
+                        // else allow replaying the message that was just listened to.
+                        let unread_filter = self.live_unread_alert.map(|(sender, _, _)| sender);
+                        if let Some(action) = self.play_unread_or_replay(
+                            unread_filter,
+                            Some(reply_peer_id),
+                            None,
+                            now,
+                            &settings,
+                            brightness,
+                        )? {
+                            actions.push(action);
+                        }
+                    }
+                    BoxState::CardSelected {
+                        peer_node_id,
+                        color,
+                        secondary_color,
+                        ..
+                    } => {
+                        let peer_filter = self
+                            .live_unread_alert
+                            .map(|(sender, _, _)| sender)
+                            .unwrap_or(peer_node_id);
+                        if let Some(action) = self.play_unread_or_replay(
+                            Some(peer_filter),
+                            Some(peer_node_id),
+                            Some((color, secondary_color)),
+                            now,
+                            &settings,
+                            brightness,
+                        )? {
+                            actions.push(action);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -734,14 +964,20 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         };
                         self.combo_started_at_ms = None;
                         self.ble_triggered_in_combo = false;
-                        self.leds.show(
-                            LedPattern::FactoryResetConfirm { matched_steps: 0 },
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::ModeReinitialisation,
+                            PromptAnimKind::SettingsVoice {
+                                mode: SettingsVoiceKind::FactoryReset,
+                                color: None,
+                                secondary: None,
+                            },
+                            now,
+                            &settings,
                             brightness,
                         );
-                        self.audio
-                            .play_prompt(SystemPrompt::ModeReglageActive, settings.max_volume_pct);
                         return Ok(actions);
                     } else if held_ms >= FACTORY_RESET_GAUGE_START_MS {
+                        self.active_prompt_anim = None;
                         let span = FACTORY_RESET_HOLD_MS - FACTORY_RESET_GAUGE_START_MS;
                         let prog = held_ms.saturating_sub(FACTORY_RESET_GAUGE_START_MS);
                         let leds_lit = (((prog * 12) / span) as u8).clamp(1, 12);
@@ -758,24 +994,18 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         self.color_preview = None;
                         self.audio.stop_playback();
                         self.ble.start_advertising(BLE_TIMEOUT_MS / 1000);
-                        self.leds.show(LedPattern::BleOnboardingBlue, brightness);
-                        self.audio
-                            .play_prompt(SystemPrompt::ModeReglageActive, settings.max_volume_pct);
                         self.state = BoxState::BleOnboarding { started_at_ms: now };
-                        return Ok(actions);
-                    }
-                }
-
-                // 1b. Warm golden startup wave on daytime boot (2.2 s)
-                if let Some(started_at) = self.startup_started_at_ms {
-                    let elapsed = now.saturating_sub(started_at);
-                    if elapsed >= STARTUP_ANIM_MS {
-                        self.startup_started_at_ms = None;
-                        self.refresh_idle_leds();
-                    } else {
-                        let pct = ((elapsed * 100) / STARTUP_ANIM_MS).min(100) as u8;
-                        self.leds
-                            .show(LedPattern::Startup { progress_pct: pct }, brightness);
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::ModeReglageActive,
+                            PromptAnimKind::SettingsVoice {
+                                mode: SettingsVoiceKind::BleBlue,
+                                color: None,
+                                secondary: None,
+                            },
+                            now,
+                            &settings,
+                            brightness,
+                        );
                         return Ok(actions);
                     }
                 }
@@ -824,36 +1054,19 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     }
                 }
 
-                // 2b. Gentle warm-white double-beat soft feedback (1.2 s)
-                if let Some(started_at) = self.soft_feedback_started_at_ms {
-                    let elapsed = now.saturating_sub(started_at);
-                    if elapsed >= SOFT_FEEDBACK_MS {
-                        self.soft_feedback_started_at_ms = None;
-                        if matches!(self.state, BoxState::Idle) {
-                            self.refresh_idle_leds();
-                        }
+                // 2b. Audio-synced LED animations for all jingles & French voice announcements.
+                if let Some(ref anim) = self.active_prompt_anim {
+                    let elapsed = now.saturating_sub(anim.started_at_ms);
+                    if elapsed >= anim.duration_ms {
+                        self.active_prompt_anim = None;
                     } else {
-                        let pct = ((elapsed * 100) / SOFT_FEEDBACK_MS).min(100) as u8;
-                        self.leds
-                            .show(LedPattern::SoftFeedback { progress_pct: pct }, brightness);
+                        let pat = anim.pattern_at(elapsed);
+                        self.leds.show(pat, brightness);
                         return Ok(actions);
                     }
                 }
 
-                // 2c. Joyful prairie-green circular "flight" wave after releasing Red (1.6 s)
-                if let Some(started_at) = self.sent_confirm_started_at_ms {
-                    let elapsed = now.saturating_sub(started_at);
-                    if elapsed >= SENT_CONFIRM_MS {
-                        self.sent_confirm_started_at_ms = None;
-                    } else {
-                        let pct = ((elapsed * 100) / SENT_CONFIRM_MS).min(100) as u8;
-                        self.leds
-                            .show(LedPattern::SentConfirm { progress_pct: pct }, brightness);
-                        return Ok(actions);
-                    }
-                }
-
-                // 2d. Active voice playback: 100 % sender's uni/duotone colors modulated by real waveform peaks!
+                // 2c. Active voice playback: 100 % sender's uni/duotone colors modulated by real waveform peaks!
                 if let Some(ref pb) = self.active_playback {
                     let elapsed = now.saturating_sub(pb.started_at_ms);
                     if elapsed < pb.duration_ms {
@@ -884,17 +1097,26 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     self.refresh_unread_cache(now);
                 }
 
-                // Deliver deferred live-dialogue chime once playback / sent animation / recording ends.
+                // Deliver deferred live-dialogue chime once playback / prompt / recording ends.
                 if self.pending_live_chime
-                    && self.live_unread_alert.is_some()
+                    && let Some((_, u_col, u_sec)) = self.live_unread_alert
                     && self.active_playback.is_none()
-                    && self.sent_confirm_started_at_ms.is_none()
+                    && self.active_prompt_anim.is_none()
                     && !matches!(self.state, BoxState::Recording { .. })
                 {
                     self.pending_live_chime = false;
                     if !is_quiet {
-                        self.audio
-                            .play_prompt(SystemPrompt::ChimeIncoming, settings.max_volume_pct);
+                        self.trigger_prompt_with_anim(
+                            SystemPrompt::ChimeIncoming,
+                            PromptAnimKind::IncomingSparkle {
+                                color: u_col,
+                                secondary: u_sec,
+                            },
+                            now,
+                            &settings,
+                            brightness,
+                        );
+                        return Ok(actions);
                     }
                 }
 
@@ -935,7 +1157,6 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                         removed_at_ms: Some(t_rem),
                         ..
                     } if now.saturating_sub(t_rem) >= NFC_GRACE_MS => {
-                        self.card_reveal_started_at_ms = None;
                         self.live_unread_alert = None;
                         self.state = BoxState::Idle;
                         self.refresh_idle_leds();
@@ -958,23 +1179,11 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                                 brightness,
                             );
                         } else {
-                            let reveal_pct = match self.card_reveal_started_at_ms {
-                                Some(t0) => {
-                                    let el = now.saturating_sub(t0);
-                                    if el >= CARD_REVEAL_MS {
-                                        self.card_reveal_started_at_ms = None;
-                                        100
-                                    } else {
-                                        ((el * 100) / CARD_REVEAL_MS).clamp(10, 100) as u8
-                                    }
-                                }
-                                None => 100,
-                            };
                             self.leds.show(
                                 LedPattern::CardSelected {
                                     color,
                                     secondary: secondary_color,
-                                    reveal_pct,
+                                    reveal_pct: 100,
                                 },
                                 brightness,
                             );
@@ -1076,7 +1285,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                             );
                         }
                     }
-                    BoxState::UnknownCard { .. } => {}
+                    BoxState::UnknownCard { .. } => {
+                        if is_quiet {
+                            self.leds.show(LedPattern::IdleSleep, 0);
+                        } else {
+                            self.refresh_idle_leds();
+                        }
+                    }
                 }
             }
         }
@@ -1123,8 +1338,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                     LedPattern::FactoryResetConfirm { matched_steps: 4 },
                     brightness,
                 );
-                self.audio
-                    .play_prompt(SystemPrompt::ChimeSent, settings.max_volume_pct);
+                let vol = self.effective_prompt_volume(settings);
+                self.audio.play_prompt(SystemPrompt::ChimeSent, vol);
                 self.state = BoxState::Idle;
                 actions.push(BoxAction::FactoryResetTriggered);
             } else {
@@ -1151,6 +1366,66 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         }
     }
 
+    fn effective_prompt_volume(&self, settings: &BoxSettings) -> u8 {
+        if settings.is_quiet_at(self.clock.local_minutes_since_midnight()) {
+            settings.max_volume_pct.min(QUIET_MAX_VOLUME_PCT)
+        } else {
+            settings.max_volume_pct
+        }
+    }
+
+    fn start_prompt_anim_from_asset(
+        &mut self,
+        prompt: SystemPrompt,
+        kind: PromptAnimKind,
+        now_ms: u64,
+        brightness: u8,
+    ) {
+        let duration_ms = prompt_duration_ms(prompt);
+        let peaks = prompt_waveform_peaks(prompt).to_vec();
+        let anim = ActivePromptAnim {
+            kind,
+            started_at_ms: now_ms,
+            duration_ms,
+            peaks,
+        };
+        self.leds.show(anim.pattern_at(0), brightness);
+        self.active_prompt_anim = Some(anim);
+    }
+
+    fn start_custom_prompt_anim(
+        &mut self,
+        kind: PromptAnimKind,
+        pcm: &[i16],
+        now_ms: u64,
+        brightness: u8,
+    ) {
+        let duration_ms = ((pcm.len() as u64) * 1000 / u64::from(SAMPLE_RATE_HZ)).max(100);
+        let bar_count = (duration_ms / 25).clamp(8, 200) as usize;
+        let peaks = extract_waveform_peaks(pcm, bar_count);
+        let anim = ActivePromptAnim {
+            kind,
+            started_at_ms: now_ms,
+            duration_ms,
+            peaks,
+        };
+        self.leds.show(anim.pattern_at(0), brightness);
+        self.active_prompt_anim = Some(anim);
+    }
+
+    fn trigger_prompt_with_anim(
+        &mut self,
+        prompt: SystemPrompt,
+        kind: PromptAnimKind,
+        now_ms: u64,
+        settings: &BoxSettings,
+        brightness: u8,
+    ) {
+        let vol = self.effective_prompt_volume(settings);
+        self.audio.play_prompt(prompt, vol);
+        self.start_prompt_anim_from_asset(prompt, kind, now_ms, brightness);
+    }
+
     fn begin_recording(
         &mut self,
         target_peer_id: [u8; 32],
@@ -1161,13 +1436,12 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         brightness: u8,
     ) {
         self.active_playback = None;
-        self.sent_confirm_started_at_ms = None;
-        self.soft_feedback_started_at_ms = None;
+        self.active_prompt_anim = None;
         self.live_unread_alert = None;
         self.pending_live_chime = false;
         self.audio.stop_playback();
-        self.audio
-            .play_prompt(SystemPrompt::ChimeStartTalk, settings.max_volume_pct);
+        let vol = self.effective_prompt_volume(settings);
+        self.audio.play_prompt(SystemPrompt::ChimeStartTalk, vol);
         // CRITICAL SECURITY & HARDWARE INVARIANT (SEC-10):
         // Hardware speaker shutdown MUST happen strictly BEFORE starting microphone capture.
         self.audio.set_amp_shutdown(true);
@@ -1204,7 +1478,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             removed_at_ms: Some(now_ms),
         };
 
-        // Ignore accidental taps shorter than 800 ms.
+        // Ignore accidental taps shorter than 800 ms (silent — avoids chattering on bumps).
         if elapsed_ms < u64::from(MIN_VOICE_DURATION_MS) {
             self.leds.show(
                 LedPattern::CardSelected {
@@ -1219,11 +1493,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 
         // Never send a silent/fake message if the microphone is unplugged or failed capture!
         if pcm.is_empty() {
-            self.soft_feedback_started_at_ms = Some(now_ms);
-            self.leds
-                .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
-            self.audio
-                .play_prompt(SystemPrompt::PoseUneCarte, settings.max_volume_pct);
+            self.trigger_prompt_with_anim(
+                SystemPrompt::MicroAbsent,
+                PromptAnimKind::PromptMicMissing,
+                now_ms,
+                settings,
+                brightness,
+            );
             return Ok(None);
         }
 
@@ -1256,11 +1532,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         )?;
         self.store.enqueue_outbox(&envelope, &waveform)?;
 
-        self.sent_confirm_started_at_ms = Some(now_ms);
-        self.leds
-            .show(LedPattern::SentConfirm { progress_pct: 0 }, brightness);
-        self.audio
-            .play_prompt(SystemPrompt::ChimeSent, settings.max_volume_pct);
+        self.trigger_prompt_with_anim(
+            SystemPrompt::ChimeSent,
+            PromptAnimKind::SentConfirm,
+            now_ms,
+            settings,
+            brightness,
+        );
 
         Ok(Some(BoxAction::OutboxEnqueued {
             msg_id,
@@ -1268,42 +1546,72 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         }))
     }
 
-    fn play_next_or_latest(
+    fn play_unread_only(
         &mut self,
         peer_filter: Option<[u8; 32]>,
         now_ms: u64,
         settings: &BoxSettings,
         brightness: u8,
     ) -> coucou_core::Result<Option<BoxAction>> {
-        let filter_ref = peer_filter.as_ref();
-        let unread = self.store.list_unread_inbox(filter_ref)?;
+        let unread = self.store.list_unread_inbox(peer_filter.as_ref())?;
+        let Some(msg) = unread.into_iter().next() else {
+            // No card placed and no unread message: complete no-op (zero audio, zero LED change).
+            return Ok(None);
+        };
+        self.play_message(msg, peer_filter.is_none(), now_ms, settings, brightness)
+    }
+
+    fn play_unread_or_replay(
+        &mut self,
+        unread_filter: Option<[u8; 32]>,
+        replay_filter: Option<[u8; 32]>,
+        empty_prompt_colors: Option<(ContactColor, Option<ContactColor>)>,
+        now_ms: u64,
+        settings: &BoxSettings,
+        brightness: u8,
+    ) -> coucou_core::Result<Option<BoxAction>> {
+        let unread = self.store.list_unread_inbox(unread_filter.as_ref())?;
         let candidate = if let Some(first) = unread.into_iter().next() {
             Some(first)
+        } else if let Some(replay_peer) = replay_filter {
+            self.store.latest_inbox_message(Some(&replay_peer))?
         } else {
-            self.store.latest_inbox_message(filter_ref)?
+            None
         };
 
         let Some(msg) = candidate else {
-            self.soft_feedback_started_at_ms = Some(now_ms);
-            self.leds
-                .show(LedPattern::SoftFeedback { progress_pct: 0 }, brightness);
-            self.audio
-                .play_prompt(SystemPrompt::PasDeMessage, settings.max_volume_pct);
+            if let Some((color, secondary)) = empty_prompt_colors {
+                self.trigger_prompt_with_anim(
+                    SystemPrompt::PasDeMessage,
+                    PromptAnimKind::PromptNoMessage { color, secondary },
+                    now_ms,
+                    settings,
+                    brightness,
+                );
+            }
             return Ok(None);
         };
 
+        // Announce sender name when listening without a card placed on the box.
+        let announce_sender = !matches!(self.state, BoxState::CardSelected { .. });
+        self.play_message(msg, announce_sender, now_ms, settings, brightness)
+    }
+
+    fn play_message(
+        &mut self,
+        msg: coucou_core::storage::StoredMessage,
+        should_announce_sender: bool,
+        now_ms: u64,
+        settings: &BoxSettings,
+        brightness: u8,
+    ) -> coucou_core::Result<Option<BoxAction>> {
         let (color, secondary_color) = self
             .store
             .get_peer(&msg.peer_node_id)?
             .map(|p| (p.color, p.secondary_color))
             .unwrap_or((ContactColor::Prairie, None));
 
-        let is_quiet = settings.is_quiet_at(self.clock.local_minutes_since_midnight());
-        let volume = if is_quiet {
-            settings.max_volume_pct.min(45)
-        } else {
-            settings.max_volume_pct
-        };
+        let volume = self.effective_prompt_volume(settings);
 
         let playback_dur_ms = u64::from(msg.duration_ms).max(1_000);
         let initial_level = msg
@@ -1311,6 +1619,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
             .first()
             .map(|&p| ((u16::from(p) * 100) / 255) as u8)
             .unwrap_or(70);
+        self.active_prompt_anim = None;
         self.active_playback = Some(ActivePlayback {
             started_at_ms: now_ms,
             duration_ms: playback_dur_ms,
@@ -1330,16 +1639,13 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
         let raw_audio = self.store.read_inbox_audio(msg.msg_id)?;
         let msg_pcm = decode_audio_pcm_v1(&raw_audio).unwrap_or_default();
 
-        // Announce who sent the message ONLY when listening without a card placed
-        // (when the contact's card was just placed, its name was already spoken on card tap).
-        let should_announce_sender = peer_filter.is_none();
         if should_announce_sender {
             if let Ok(Some(label_raw)) = self.store.read_spoken_label(&msg.peer_node_id)
                 && let Some(label_pcm) = decode_audio_pcm_v1(&label_raw)
                 && !label_pcm.is_empty()
             {
                 // Seamless single PCM stream: [spoken_name] + [250 ms pause] + [voice message]
-                let pause_samples = (coucou_core::audio::SAMPLE_RATE_HZ as usize) / 4;
+                let pause_samples = (SAMPLE_RATE_HZ as usize) / 4;
                 let mut combined =
                     Vec::with_capacity(label_pcm.len() + pause_samples + msg_pcm.len());
                 combined.extend_from_slice(&label_pcm);
@@ -1347,7 +1653,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                 combined.extend_from_slice(&msg_pcm);
                 self.audio.play_voice_pcm(&combined, volume);
             } else {
-                // No custom spoken label yet: play spoken-name hook (mock/chime) then voice PCM.
+                // No custom spoken label yet: play spoken-name hook (chime) then voice PCM.
                 self.audio.play_spoken_name(&msg.peer_node_id, volume);
                 self.audio.play_voice_pcm(&msg_pcm, volume);
             }
@@ -1412,7 +1718,7 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
     fn refresh_idle_leds(&mut self) {
         if !matches!(self.state, BoxState::Idle)
             || self.color_preview.is_some()
-            || self.startup_started_at_ms.is_some()
+            || self.active_prompt_anim.is_some()
         {
             return;
         }
@@ -1465,12 +1771,14 @@ mod tests {
 
     struct MockAudio {
         calls: Vec<AudioCall>,
+        volumes: Vec<u8>,
         fake_pcm: Vec<i16>,
     }
     impl Default for MockAudio {
         fn default() -> Self {
             Self {
                 calls: Vec::new(),
+                volumes: Vec::new(),
                 fake_pcm: vec![1_000, -1_000, 3_000, -3_000, 2_000, -2_000],
             }
         }
@@ -1486,14 +1794,17 @@ mod tests {
             self.calls.push(AudioCall::StopRecording);
             self.fake_pcm.clone()
         }
-        fn play_prompt(&mut self, prompt: SystemPrompt, _volume_pct: u8) {
+        fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8) {
             self.calls.push(AudioCall::Prompt(prompt));
+            self.volumes.push(volume_pct);
         }
-        fn play_spoken_name(&mut self, peer_node_id: &[u8; 32], _volume_pct: u8) {
+        fn play_spoken_name(&mut self, peer_node_id: &[u8; 32], volume_pct: u8) {
             self.calls.push(AudioCall::SpokenName(*peer_node_id));
+            self.volumes.push(volume_pct);
         }
-        fn play_voice_pcm(&mut self, pcm: &[i16], _volume_pct: u8) {
+        fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
             self.calls.push(AudioCall::PlayVoice(pcm.len()));
+            self.volumes.push(volume_pct);
         }
         fn stop_playback(&mut self) {
             self.calls.push(AudioCall::StopPlayback);
@@ -1836,13 +2147,24 @@ mod tests {
             Some(&AudioCall::PlayVoice(expected_combined_len))
         );
 
+        // Card tap plays [ChimeCardTap] + [70 ms silence] + [spoken label]
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04AABBCC112233".into(),
         })?;
+        let tap_len = prompt_pcm(SystemPrompt::ChimeCardTap).len();
+        let pause_70ms = (SAMPLE_RATE_HZ as usize * 70) / 1000;
+        let expected_tap_len = tap_len + pause_70ms + label_decoded_len;
         assert_eq!(
             ctrl.audio().calls.last(),
-            Some(&AudioCall::PlayVoice(label_decoded_len))
+            Some(&AudioCall::PlayVoice(expected_tap_len))
         );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::SpokenNamePulse {
+                color: ContactColor::Neige,
+                ..
+            })
+        ));
         let played_with_card = ctrl.handle(BoxEvent::GreenPressed)?;
         assert_eq!(played_with_card.len(), 1);
         assert_eq!(
@@ -1885,16 +2207,18 @@ mod tests {
             ctrl.audio().calls.last(),
             Some(&AudioCall::Prompt(SystemPrompt::ChimeIncoming))
         );
-        assert_eq!(
+        assert!(matches!(
             ctrl.leds().history.last().map(|(p, _)| *p),
-            Some(LedPattern::UnreadPulse {
+            Some(LedPattern::IncomingSparkle {
                 color: ContactColor::Neige,
                 secondary: None,
+                ..
             })
-        );
+        ));
 
-        // 3. On next Tick, UnreadPulse stays active (dialogue mode keeps alerting!)
-        ctrl.clock_mut().advance_ms(20);
+        // 3. After ChimeIncoming finishes, transitions into UnreadPulse comet!
+        ctrl.clock_mut().advance_ms(prompt_duration_ms(SystemPrompt::ChimeIncoming) + 50);
+        ctrl.handle(BoxEvent::Tick)?;
         ctrl.handle(BoxEvent::Tick)?;
         assert_eq!(
             ctrl.leds().history.last().map(|(p, _)| *p),
@@ -1929,7 +2253,7 @@ mod tests {
             })
         );
 
-        // 6. Another instant reply arrives during QuickReplyWindow -> chimes & pulses immediately!
+        // 6. Another instant reply arrives during QuickReplyWindow -> chimes & sparkles immediately!
         let reply2_id = Uuid::now_v7();
         ctrl.store_mut().store_inbox_message(
             reply2_id,
@@ -1947,13 +2271,14 @@ mod tests {
             ctrl.audio().calls.last(),
             Some(&AudioCall::Prompt(SystemPrompt::ChimeIncoming))
         );
-        assert_eq!(
+        assert!(matches!(
             ctrl.leds().history.last().map(|(p, _)| *p),
-            Some(LedPattern::UnreadPulse {
+            Some(LedPattern::IncomingSparkle {
                 color: ContactColor::Neige,
                 secondary: None,
+                ..
             })
-        );
+        ));
         Ok(())
     }
 
@@ -1968,7 +2293,7 @@ mod tests {
             ContactColor::Ciel,
             100,
         )?;
-        // Default quiet hours are 20:00..07:00 -> 22:30 (1350 min) is nighttime!
+        // Default quiet hours are 20:00..07:30 -> 22:30 (1350 min) is nighttime!
         let mut ctrl = CoucouBoxController::new(
             box_id,
             store,
@@ -1977,8 +2302,9 @@ mod tests {
             MockBle::default(),
             MockClock::new(22 * 60 + 30),
         )?;
-        // Booted pitch-dark (no startup wave at night!)
+        // Booted pitch-dark (no startup wave or chime at night!)
         assert_eq!(ctrl.leds().history.last(), Some(&(LedPattern::IdleSleep, 0)));
+        assert!(ctrl.audio().calls.is_empty());
 
         // Message arrives at 22:30 -> stays silent & pitch-dark!
         ctrl.handle(BoxEvent::IncomingVoiceArrived {
@@ -1987,6 +2313,276 @@ mod tests {
         })?;
         assert!(ctrl.audio().calls.is_empty());
         assert_eq!(ctrl.leds().history.last(), Some(&(LedPattern::IdleSleep, 0)));
+
+        // Manual Red press at night -> gentle guide at <= 45% volume and quiet_led_pct (8%), then back to IdleSleep!
+        ctrl.handle(BoxEvent::RedPressed)?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::PoseUneCarte))
+        );
+        assert_eq!(ctrl.audio().volumes.last(), Some(&QUIET_MAX_VOLUME_PCT));
+        assert!(matches!(
+            ctrl.leds().history.last(),
+            Some((LedPattern::PromptGuideCard { .. }, 8))
+        ));
+        ctrl.handle(BoxEvent::RedReleased)?;
+        ctrl.clock_mut().advance_ms(prompt_duration_ms(SystemPrompt::PoseUneCarte) + 50);
+        ctrl.handle(BoxEvent::Tick)?;
+        ctrl.handle(BoxEvent::Tick)?;
+        assert_eq!(ctrl.leds().history.last(), Some(&(LedPattern::IdleSleep, 0)));
+        Ok(())
+    }
+
+    #[test]
+    fn green_without_card_and_no_unread_is_complete_noop() -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+        // Daytime boot played ChimeStartup
+        assert_eq!(
+            ctrl.audio().calls.first(),
+            Some(&AudioCall::Prompt(SystemPrompt::ChimeStartup))
+        );
+        let base_audio_len = ctrl.audio().calls.len();
+        let base_led_len = ctrl.leds().history.len();
+
+        // 1. Empty inbox + Idle + Green -> ZERO audio, ZERO LED change
+        assert!(ctrl.handle(BoxEvent::GreenPressed)?.is_empty());
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        assert_eq!(ctrl.audio().calls.len(), base_audio_len);
+        assert_eq!(ctrl.leds().history.len(), base_led_len);
+
+        // 2. Inbox has ONLY already-read message + Idle + Green -> STILL ZERO audio, ZERO LED change
+        let msg_id = Uuid::now_v7();
+        ctrl.store_mut().store_inbox_message(
+            msg_id,
+            &mamie_id,
+            2_000,
+            &[10, 20],
+            &encode_audio_pcm_v1(&[100, -100]),
+            1_700_000_000,
+        )?;
+        ctrl.store_mut().mark_inbox_played(msg_id, 1_700_000_010)?;
+        assert!(ctrl.handle(BoxEvent::GreenPressed)?.is_empty());
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        assert_eq!(ctrl.audio().calls.len(), base_audio_len);
+        assert_eq!(ctrl.leds().history.len(), base_led_len);
+
+        // 3. With a card placed and NO messages for a contact -> plays PasDeMessage + PromptNoMessage
+        let papa = DeviceIdentity::generate();
+        ctrl.store_mut().upsert_peer(
+            &papa.signed_card("Papa", DeviceKind::Phone),
+            PeerRole::Contact,
+            ContactColor::Prairie,
+            200,
+        )?;
+        ctrl.store_mut()
+            .assign_nfc_card("04PAPACARD1111", &papa.node_id(), 200)?;
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04PAPACARD1111".into(),
+        })?;
+        assert!(ctrl.handle(BoxEvent::GreenPressed)?.is_empty());
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::PasDeMessage))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptNoMessage {
+                color: ContactColor::Prairie,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn quick_reply_window_replays_last_message_when_no_unread() -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+        let msg_id = Uuid::now_v7();
+        ctrl.store_mut().store_inbox_message(
+            msg_id,
+            &mamie_id,
+            1_500,
+            &[30, 60],
+            &encode_audio_pcm_v1(&[120, -120]),
+            1_700_000_000,
+        )?;
+        // First Green press plays unread and enters QuickReplyWindow
+        assert_eq!(ctrl.handle(BoxEvent::GreenPressed)?.len(), 1);
+        ctrl.handle(BoxEvent::GreenReleased)?;
+        assert!(matches!(ctrl.state(), BoxState::QuickReplyWindow { .. }));
+
+        // Second Green press inside QuickReplyWindow (no unread left) replays the same message!
+        let replayed = ctrl.handle(BoxEvent::GreenPressed)?;
+        assert_eq!(
+            replayed,
+            vec![BoxAction::MessagePlayed {
+                msg_id,
+                sender_id: mamie_id
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_reply_blocks_second_send_until_contact_replies_even_for_boxes()
+    -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+        // Enable wait_for_reply_before_next
+        let mut s = ctrl.store().get_settings()?;
+        s.wait_for_reply_before_next = true;
+        ctrl.store_mut().save_settings(&s)?;
+        ctrl.invalidate_settings_cache();
+
+        // Also add a second Box peer to verify the rule applies to ALL contacts (Phone + Box)
+        let copain_box = DeviceIdentity::generate();
+        ctrl.store_mut().upsert_peer(
+            &copain_box.signed_card("Boîte d'Émile", DeviceKind::Box),
+            PeerRole::Contact,
+            ContactColor::Lagon,
+            200,
+        )?;
+        ctrl.store_mut()
+            .assign_nfc_card("04EMILEBOX2222", &copain_box.node_id(), 200)?;
+
+        // Send 1st message to Mamie -> succeeds
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04AABBCC112233".into(),
+        })?;
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.clock_mut().advance_ms(1_500);
+        assert_eq!(ctrl.handle(BoxEvent::RedReleased)?.len(), 1);
+
+        // Try 2nd message to Mamie -> BLOCKED with AttendsReponse + PromptWaitReply (no recording!)
+        let calls_before = ctrl.audio().calls.len();
+        ctrl.handle(BoxEvent::RedPressed)?;
+        assert!(!matches!(ctrl.state(), BoxState::Recording { .. }));
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::AttendsReponse))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptWaitReply {
+                color: ContactColor::Neige,
+                ..
+            })
+        ));
+        assert!(ctrl.handle(BoxEvent::RedReleased)?.is_empty());
+        assert!(!ctrl.audio().calls[calls_before..].contains(&AudioCall::StartRecording));
+
+        // Sending to a DIFFERENT contact (a Box!) still works
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04EMILEBOX2222".into(),
+        })?;
+        ctrl.handle(BoxEvent::RedPressed)?;
+        assert!(matches!(ctrl.state(), BoxState::Recording { .. }));
+        ctrl.clock_mut().advance_ms(1_500);
+        assert_eq!(ctrl.handle(BoxEvent::RedReleased)?.len(), 1);
+
+        // 2nd send to the Box is ALSO blocked
+        ctrl.handle(BoxEvent::RedPressed)?;
+        assert!(!matches!(ctrl.state(), BoxState::Recording { .. }));
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::AttendsReponse))
+        );
+        ctrl.handle(BoxEvent::RedReleased)?;
+
+        // Incoming reply from Mamie (even BEFORE listening!) immediately unlocks Mamie
+        let reply_ts = ctrl.clock_mut().now_utc_secs() + 1;
+        ctrl.store_mut().store_inbox_message(
+            Uuid::now_v7(),
+            &mamie_id,
+            1_000,
+            &[10, 20],
+            &encode_audio_pcm_v1(&[100, -100]),
+            reply_ts,
+        )?;
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04AABBCC112233".into(),
+        })?;
+        ctrl.handle(BoxEvent::RedPressed)?;
+        assert!(matches!(ctrl.state(), BoxState::Recording { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_card_micro_missing_setup_success_and_factory_reset_prompts()
+    -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+
+        // Unknown card -> CarteInconnue + PromptUnknownCard
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04BLANK0000".into(),
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::CarteInconnue))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptUnknownCard { .. })
+        ));
+        ctrl.handle(BoxEvent::NfcCardRemoved)?;
+
+        // Empty mic capture -> MicroAbsent + PromptMicMissing
+        ctrl.audio_mut().fake_pcm = Vec::new();
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04AABBCC112233".into(),
+        })?;
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.clock_mut().advance_ms(1_500);
+        assert!(ctrl.handle(BoxEvent::RedReleased)?.is_empty());
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::MicroAbsent))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptMicMissing { .. })
+        ));
+
+        // NFC pairing -> CarteAssociee + SetupSuccess
+        ctrl.handle(BoxEvent::AdminStartNfcPairing {
+            peer_node_id: mamie_id,
+            color: ContactColor::Tournesol,
+            secondary_color: None,
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::PoseLaCartePourAssocier))
+        );
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04NEWCARD9999".into(),
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::CarteAssociee))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::SetupSuccess {
+                color: Some(ContactColor::Tournesol),
+                ..
+            })
+        ));
+
+        // 15 s factory reset hold -> ModeReinitialisation + SettingsVoice(FactoryReset)
+        ctrl.handle(BoxEvent::RedPressed)?;
+        ctrl.handle(BoxEvent::GreenPressed)?;
+        ctrl.clock_mut().advance_ms(15_100);
+        ctrl.handle(BoxEvent::Tick)?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::ModeReinitialisation))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::SettingsVoice {
+                mode: SettingsVoiceKind::FactoryReset,
+                ..
+            })
+        ));
         Ok(())
     }
 }

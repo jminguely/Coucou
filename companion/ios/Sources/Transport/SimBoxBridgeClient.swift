@@ -126,12 +126,14 @@ public enum SimBoxBridgeClient {
         port: Int,
         maxVolumePct: Int,
         quietStartMin: Int,
-        quietEndMin: Int
+        quietEndMin: Int,
+        waitForReplyBeforeNext: Bool = false
     ) async {
         struct Payload: Encodable {
             let max_volume_pct: Int
             let quiet_start_min: Int
             let quiet_end_min: Int
+            let wait_for_reply_before_next: Bool
         }
         let _: [String: Bool]? = try? await post(
             port: port,
@@ -139,7 +141,8 @@ public enum SimBoxBridgeClient {
             payload: Payload(
                 max_volume_pct: maxVolumePct,
                 quiet_start_min: quietStartMin,
-                quiet_end_min: quietEndMin
+                quiet_end_min: quietEndMin,
+                wait_for_reply_before_next: waitForReplyBeforeNext
             )
         )
     }

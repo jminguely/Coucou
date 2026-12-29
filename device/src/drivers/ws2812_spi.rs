@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use coucou_core::protocol::ContactColor;
 
-use crate::hal::LedPattern;
+use crate::hal::{LedPattern, SettingsVoiceKind};
 #[cfg(target_os = "linux")]
 use crate::hal::LedRingHal;
 
@@ -29,8 +29,13 @@ pub const LED_FPS: f64 = 50.0;
 const WARM_GOLD_RGB: [u8; 3] = [0xFF, 0xCC, 0x66];
 /// Soft warm white for gentle non-punitive feedback.
 const SOFT_WHITE_RGB: [u8; 3] = [0xFF, 0xEE, 0xCC];
-/// Soft amber for offline indicator.
+/// Soft pearl-lavender accent for questioning unknown-card sway.
+const SOFT_PEARL_RGB: [u8; 3] = [0xD8, 0xC8, 0xFF];
+/// Soft amber for offline indicator & hourglass wait-for-reply pendulum.
 const SOFT_AMBER_RGB: [u8; 3] = [0xFF, 0x68, 0x00];
+const WARM_HOURGLASS_AMBER_RGB: [u8; 3] = [0xFF, 0x98, 0x20];
+/// Soft coral-amber for distinct missing-microphone diagnostic pulse.
+const CORAL_AMBER_RGB: [u8; 3] = [0xFF, 0x4E, 0x28];
 
 /// Applies perceptual Gamma 2.2 correction for linear WS2812B LEDs so colors remain pure
 /// and deeply saturated instead of washing out into pastel shades.
@@ -96,7 +101,6 @@ fn scale_rgb(rgb: [u8; 3], factor: f64) -> [u8; 3] {
     ]
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn blend_pixels(
     from: &[[u8; 3]; NUM_LEDS],
     to: &[[u8; 3]; NUM_LEDS],
@@ -112,6 +116,16 @@ fn blend_pixels(
         }
     }
     out
+}
+
+fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    let u = t.clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    [
+        (f64::from(a[0]) * inv + f64::from(b[0]) * u).round().clamp(0.0, 255.0) as u8,
+        (f64::from(a[1]) * inv + f64::from(b[1]) * u).round().clamp(0.0, 255.0) as u8,
+        (f64::from(a[2]) * inv + f64::from(b[2]) * u).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 fn pixel_color_for_half(
@@ -248,6 +262,46 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
             }
         }
 
+        LedPattern::IncomingSparkle {
+            color,
+            secondary,
+            progress_pct,
+            level_pct,
+        } => {
+            // Crystalline PictoChat sparkle burst in sender's color(s) blooming into the comet
+            let primary = color.led_rgb();
+            let sec = secondary.filter(|&c| c != color).map(ContactColor::led_rgb);
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.45 + 0.55 * (f64::from(level_pct.min(100)) / 100.0);
+            let comet_head = (t * 8.0).rem_euclid(NUM_LEDS as f64);
+            let mut sparkle_ring = [[0u8; 3]; NUM_LEDS];
+            const SPARK_PHASES: [f64; NUM_LEDS] = [
+                0.0, 2.1, 4.3, 0.9, 3.2, 5.1, 1.7, 3.9, 5.8, 2.6, 0.4, 4.8,
+            ];
+            for (i, px) in sparkle_ring.iter_mut().enumerate() {
+                let base = pixel_color_for_half(i, primary, sec);
+                let shimmer = 0.5 + 0.5 * (t * 11.0 + SPARK_PHASES[i]).sin();
+                let glint = shimmer.powf(3.0) * amp;
+                let tinted = lerp_rgb(base, SOFT_WHITE_RGB, glint * 0.45);
+                *px = scale_rgb(tinted, (0.30 + 0.70 * glint).min(1.0));
+            }
+            if p >= 0.55 {
+                let u = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
+                let mut comet_ring = [[0u8; 3]; NUM_LEDS];
+                for (i, px) in comet_ring.iter_mut().enumerate() {
+                    let trail = (comet_head - i as f64).rem_euclid(NUM_LEDS as f64);
+                    if trail < 4.5 {
+                        let base = pixel_color_for_half(i, primary, sec);
+                        let intensity = (1.0 - trail / 4.5).powf(1.7);
+                        *px = scale_rgb(base, intensity);
+                    }
+                }
+                pixels = blend_pixels(&sparkle_ring, &comet_ring, u * 0.85);
+            } else {
+                pixels = sparkle_ring;
+            }
+        }
+
         LedPattern::CardSelected {
             color,
             secondary,
@@ -270,6 +324,33 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
                     if lit > 0.0 {
                         *px = scale_rgb(pixel_color_for_half(i, primary, sec), lit);
                     }
+                }
+            }
+        }
+
+        LedPattern::SpokenNamePulse {
+            color,
+            secondary,
+            progress_pct,
+            level_pct,
+        } => {
+            // Symmetrical 12h->6h opening during first 25%, then living voice-modulated halo
+            let primary = color.led_rgb();
+            let sec = secondary.filter(|&c| c != color).map(ContactColor::led_rgb);
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let reveal = if p < 0.25 { p / 0.25 } else { 1.0 };
+            let reach = reveal * 6.5;
+            let voice_amp = 0.55 + 0.45 * (f64::from(level_pct.min(100)) / 100.0);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let dist_from_top = circular_dist(i as f64, 0.0);
+                let lit = (reach - dist_from_top).clamp(0.0, 1.2) / 1.2;
+                if lit > 0.0 {
+                    let angle = (i as f64) * (2.0 * PI / NUM_LEDS as f64);
+                    let ripple = 0.84 + 0.16 * (angle * 2.0 - t * 4.2).sin();
+                    *px = scale_rgb(
+                        pixel_color_for_half(i, primary, sec),
+                        (lit * voice_amp * ripple).clamp(0.0, 1.0),
+                    );
                 }
             }
         }
@@ -348,6 +429,182 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
             pixels.fill(scale_rgb(SOFT_WHITE_RGB, wave * 0.75));
         }
 
+        LedPattern::PromptGuideCard {
+            progress_pct,
+            level_pct,
+        } => {
+            // Warm-white gentle clockwise invitation sweep modulated by voice envelope
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.45 + 0.55 * (f64::from(level_pct.min(100)) / 100.0);
+            let head = (p * NUM_LEDS as f64 * 2.0).rem_euclid(NUM_LEDS as f64);
+            let env = if p > 0.85 {
+                ((1.0 - p) / 0.15).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let d = circular_dist(i as f64, head);
+                let wave = (1.0 - (d / 4.2).min(1.0)).powf(1.3);
+                *px = scale_rgb(SOFT_WHITE_RGB, (0.18 + 0.72 * wave) * amp * env);
+            }
+        }
+
+        LedPattern::PromptUnknownCard {
+            progress_pct,
+            level_pct,
+        } => {
+            // Gentle questioning pendulum sway blending warm white & soft pearl-lavender
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.42 + 0.58 * (f64::from(level_pct.min(100)) / 100.0);
+            let env = if p > 0.85 {
+                ((1.0 - p) / 0.15).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Pendulum swings smoothly left <-> right across the top arc
+            let sway_pos = (3.0 * (p * 4.0 * PI).sin()).rem_euclid(NUM_LEDS as f64);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let d = circular_dist(i as f64, sway_pos);
+                let spot = (1.0 - (d / 3.4).min(1.0)).powf(1.4);
+                let blend = 0.5 + 0.5 * (p * 4.0 * PI + i as f64 * 0.4).sin();
+                let rgb = lerp_rgb(SOFT_WHITE_RGB, SOFT_PEARL_RGB, blend);
+                *px = scale_rgb(rgb, (0.14 + 0.76 * spot) * amp * env);
+            }
+        }
+
+        LedPattern::PromptNoMessage {
+            color,
+            secondary,
+            progress_pct,
+            level_pct,
+        } => {
+            // Soft breath blending contact color(s) + warm white that gently exhales downward
+            let primary = color.led_rgb();
+            let sec = secondary.filter(|&c| c != color).map(ContactColor::led_rgb);
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.50 + 0.50 * (f64::from(level_pct.min(100)) / 100.0);
+            let exhale = (0.5 * (1.0 + (PI * p).cos())).powf(0.9).max(0.08);
+            let white_mix = 0.35 + 0.25 * (p * PI).sin();
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let base = pixel_color_for_half(i, primary, sec);
+                let rgb = lerp_rgb(base, SOFT_WHITE_RGB, white_mix);
+                *px = scale_rgb(rgb, (0.80 * exhale * amp).clamp(0.0, 1.0));
+            }
+        }
+
+        LedPattern::PromptWaitReply {
+            color,
+            secondary,
+            progress_pct,
+            level_pct,
+        } => {
+            // Calm hourglass/pendulum combining soft warm amber and the contact's color(s)
+            let primary = color.led_rgb();
+            let sec = secondary.filter(|&c| c != color).map(ContactColor::led_rgb);
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.48 + 0.52 * (f64::from(level_pct.min(100)) / 100.0);
+            let env = if p > 0.88 {
+                ((1.0 - p) / 0.12).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Dual opposite hourglass lobes rocking gently back and forth
+            let pos_a = (p * 3.0 * PI).sin() * 2.5;
+            let pos_a = pos_a.rem_euclid(NUM_LEDS as f64);
+            let pos_b = (pos_a + NUM_LEDS as f64 * 0.5).rem_euclid(NUM_LEDS as f64);
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let base_contact = pixel_color_for_half(i, primary, sec);
+                let d_a = circular_dist(i as f64, pos_a);
+                let d_b = circular_dist(i as f64, pos_b);
+                let lobe_a = (1.0 - (d_a / 2.8).min(1.0)).powf(1.4);
+                let lobe_b = (1.0 - (d_b / 2.8).min(1.0)).powf(1.4);
+                let rgb = lerp_rgb(base_contact, WARM_HOURGLASS_AMBER_RGB, lobe_b.max(0.25));
+                let level = (0.20 + 0.72 * lobe_a.max(lobe_b)) * amp * env;
+                *px = scale_rgb(rgb, level);
+            }
+        }
+
+        LedPattern::PromptMicMissing {
+            progress_pct,
+            level_pct,
+        } => {
+            // Distinct soft coral-amber diagnostic double-pulse modulated by voice envelope
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.48 + 0.52 * (f64::from(level_pct.min(100)) / 100.0);
+            let double_pulse = if p < 0.48 {
+                (p / 0.48 * 2.0 * PI).sin().abs().powf(1.1)
+            } else {
+                0.55 + 0.45 * (t * 4.5).sin().abs()
+            };
+            let env = if p > 0.85 {
+                ((1.0 - p) / 0.15).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            pixels.fill(scale_rgb(CORAL_AMBER_RGB, (0.22 + 0.74 * double_pulse) * amp * env));
+        }
+
+        LedPattern::SetupSuccess {
+            color,
+            secondary,
+            progress_pct,
+            level_pct,
+        } => {
+            // Joyful radial bloom + shimmering celebration sparkles synced to CarteAssociee / Connectee
+            let base_primary = color.unwrap_or(ContactColor::Prairie).led_rgb();
+            let base_sec = secondary
+                .filter(|&c| Some(c) != color)
+                .map(ContactColor::led_rgb)
+                .or_else(|| color.map(|_| ContactColor::Prairie.led_rgb()));
+            let p = f64::from(progress_pct.min(100)) / 100.0;
+            let amp = 0.58 + 0.42 * (f64::from(level_pct.min(100)) / 100.0);
+            let reach = if p < 0.30 {
+                (p / 0.30) * 6.5
+            } else {
+                6.5
+            };
+            let fade = if p > 0.80 {
+                0.5 * (1.0 + (PI * ((p - 0.80) / 0.20)).cos())
+            } else {
+                1.0
+            };
+            for (i, px) in pixels.iter_mut().enumerate() {
+                let d = circular_dist(i as f64, 0.0);
+                let lit = (reach - d).clamp(0.0, 1.2) / 1.2;
+                let shimmer = 0.5 + 0.5 * (t * 10.0 + i as f64 * 1.4).sin();
+                let rgb = lerp_rgb(
+                    pixel_color_for_half(i, base_primary, base_sec),
+                    SOFT_WHITE_RGB,
+                    shimmer.powf(3.0) * 0.42,
+                );
+                *px = scale_rgb(rgb, (lit * amp * fade).clamp(0.0, 1.0));
+            }
+        }
+
+        LedPattern::SettingsVoice {
+            mode,
+            color,
+            secondary,
+            level_pct,
+        } => {
+            let base_pattern = match mode {
+                SettingsVoiceKind::BleBlue => LedPattern::BleOnboardingBlue,
+                SettingsVoiceKind::NfcPairing => LedPattern::NfcPairingPulse {
+                    color: color.unwrap_or(ContactColor::Ciel),
+                    secondary,
+                },
+                SettingsVoiceKind::FactoryReset => LedPattern::FactoryResetConfirm {
+                    matched_steps: 0,
+                },
+            };
+            let mut base = render_pattern_pixels(base_pattern, frame_idx);
+            let boost = 0.65 + 0.35 * (f64::from(level_pct.min(100)) / 100.0);
+            for px in &mut base {
+                *px = scale_rgb(*px, boost);
+            }
+            pixels = base;
+        }
+
         LedPattern::BleOnboardingBlue => {
             // Silky 50 Hz asynchronous twinkling blue stars
             const PHASES: [f64; NUM_LEDS] = [
@@ -409,7 +666,6 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
 }
 
 /// Semantic tag used to trigger a smooth ~250 ms crossfade when switching between distinct LED modes.
-#[cfg(target_os = "linux")]
 fn pattern_kind_id(pattern: LedPattern) -> u8 {
     match pattern {
         LedPattern::Off => 0,
@@ -418,24 +674,36 @@ fn pattern_kind_id(pattern: LedPattern) -> u8 {
         LedPattern::IdleSleep => 3,
         LedPattern::IdleOfflineAmber => 4,
         LedPattern::UnreadPulse { .. } => 5,
-        LedPattern::CardSelected { .. } => 6,
-        LedPattern::ColorPreview { .. } => 7,
-        LedPattern::RecordingRed { .. } => 8,
-        LedPattern::SentConfirm { .. } => 9,
-        LedPattern::PlayingVoice { .. } => 10,
-        LedPattern::SoftFeedback { .. } => 11,
-        LedPattern::BleOnboardingBlue => 12,
-        LedPattern::BleConfirmDuo { .. } => 13,
-        LedPattern::NfcPairingPulse { .. } => 14,
-        LedPattern::FactoryResetHold { .. } => 15,
-        LedPattern::FactoryResetConfirm { .. } => 16,
+        LedPattern::IncomingSparkle { .. } => 6,
+        LedPattern::CardSelected { .. } => 7,
+        LedPattern::SpokenNamePulse { .. } => 8,
+        LedPattern::ColorPreview { .. } => 9,
+        LedPattern::RecordingRed { .. } => 10,
+        LedPattern::SentConfirm { .. } => 11,
+        LedPattern::PlayingVoice { .. } => 12,
+        LedPattern::SoftFeedback { .. } => 13,
+        LedPattern::PromptGuideCard { .. } => 14,
+        LedPattern::PromptUnknownCard { .. } => 15,
+        LedPattern::PromptNoMessage { .. } => 16,
+        LedPattern::PromptWaitReply { .. } => 17,
+        LedPattern::PromptMicMissing { .. } => 18,
+        LedPattern::SetupSuccess { .. } => 19,
+        LedPattern::BleOnboardingBlue => 20,
+        LedPattern::BleConfirmDuo { .. } => 21,
+        LedPattern::NfcPairingPulse { .. } => 22,
+        LedPattern::FactoryResetHold { .. } => 23,
+        LedPattern::FactoryResetConfirm { .. } => 24,
+        LedPattern::SettingsVoice { mode, .. } => match mode {
+            SettingsVoiceKind::BleBlue => 25,
+            SettingsVoiceKind::NfcPairing => 26,
+            SettingsVoiceKind::FactoryReset => 27,
+        },
     }
 }
 
-/// Linux SPI0 WS2812B LED driver (`/dev/spidev0.0`) with automatic ~250 ms crossfade transitions.
-#[cfg(target_os = "linux")]
-pub struct LinuxWs2812Spi {
-    spi: rppal::spi::Spi,
+/// Platform-independent 12-LED ring animator with automatic ~240 ms cosine crossfades.
+/// Shared by both `LinuxWs2812Spi` (Pi 3B) and `SimLedRing` (macOS Simulator).
+pub struct LedRingAnimator {
     frame_idx: usize,
     last_kind: Option<u8>,
     last_output: [[u8; 3]; NUM_LEDS],
@@ -443,41 +711,27 @@ pub struct LinuxWs2812Spi {
     fade_step: u8,
 }
 
-#[cfg(target_os = "linux")]
-impl LinuxWs2812Spi {
-    /// 12 frames at 50 Hz = 240 ms silky crossfade between distinct patterns.
-    const CROSSFADE_FRAMES: u8 = 12;
+impl Default for LedRingAnimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    pub fn open() -> coucou_core::Result<Self> {
-        use rppal::spi::{Bus, Mode, SlaveSelect, Spi};
-        let spi = Spi::new(Bus::Spi0, SlaveSelect::Ss0, SPI_HZ, Mode::Mode0)
-            .map_err(|e| coucou_core::CoucouError::Storage(format!("SPI0 init failed: {e}")))?;
-        Ok(Self {
-            spi,
+impl LedRingAnimator {
+    /// 12 frames at 50 Hz = 240 ms silky crossfade between distinct patterns.
+    pub const CROSSFADE_FRAMES: u8 = 12;
+
+    pub fn new() -> Self {
+        Self {
             frame_idx: 0,
             last_kind: None,
             last_output: [[0u8; 3]; NUM_LEDS],
             fade_from: [[0u8; 3]; NUM_LEDS],
             fade_step: Self::CROSSFADE_FRAMES,
-        })
+        }
     }
 
-    pub fn write_pixels(
-        &mut self,
-        pixels: &[[u8; 3]; NUM_LEDS],
-        brightness_pct: u8,
-    ) -> coucou_core::Result<()> {
-        let frame = encode_ws2812_spi_frame(pixels, brightness_pct);
-        self.spi
-            .write(&frame)
-            .map_err(|e| coucou_core::CoucouError::Storage(format!("SPI0 write failed: {e}")))?;
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl LedRingHal for LinuxWs2812Spi {
-    fn show(&mut self, pattern: LedPattern, brightness_pct: u8) {
+    pub fn render_next(&mut self, pattern: LedPattern) -> [[u8; 3]; NUM_LEDS] {
         let kind = pattern_kind_id(pattern);
         if self.last_kind.is_some() && self.last_kind != Some(kind) {
             self.fade_from = self.last_output;
@@ -498,6 +752,46 @@ impl LedRingHal for LinuxWs2812Spi {
         };
 
         self.last_output = rendered;
+        rendered
+    }
+}
+
+/// Linux SPI0 WS2812B LED driver (`/dev/spidev0.0`) with automatic ~240 ms crossfade transitions.
+#[cfg(target_os = "linux")]
+pub struct LinuxWs2812Spi {
+    spi: rppal::spi::Spi,
+    animator: LedRingAnimator,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxWs2812Spi {
+    pub fn open() -> coucou_core::Result<Self> {
+        use rppal::spi::{Bus, Mode, SlaveSelect, Spi};
+        let spi = Spi::new(Bus::Spi0, SlaveSelect::Ss0, SPI_HZ, Mode::Mode0)
+            .map_err(|e| coucou_core::CoucouError::Storage(format!("SPI0 init failed: {e}")))?;
+        Ok(Self {
+            spi,
+            animator: LedRingAnimator::new(),
+        })
+    }
+
+    pub fn write_pixels(
+        &mut self,
+        pixels: &[[u8; 3]; NUM_LEDS],
+        brightness_pct: u8,
+    ) -> coucou_core::Result<()> {
+        let frame = encode_ws2812_spi_frame(pixels, brightness_pct);
+        self.spi
+            .write(&frame)
+            .map_err(|e| coucou_core::CoucouError::Storage(format!("SPI0 write failed: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LedRingHal for LinuxWs2812Spi {
+    fn show(&mut self, pattern: LedPattern, brightness_pct: u8) {
+        let rendered = self.animator.render_next(pattern);
         let _ = self.write_pixels(&rendered, brightness_pct);
     }
 }
@@ -564,5 +858,84 @@ mod tests {
         // Crossfade blend halfway
         let mid = blend_pixels(&[[0, 0, 0]; NUM_LEDS], &[[100, 200, 50]; NUM_LEDS], 0.5);
         assert_eq!(mid[0], [50, 100, 25]);
+    }
+
+    #[test]
+    fn audio_synced_led_patterns_and_animator_crossfade_render_cleanly() {
+        let patterns = [
+            LedPattern::IncomingSparkle {
+                color: ContactColor::Lagon,
+                secondary: Some(ContactColor::Tournesol),
+                progress_pct: 30,
+                level_pct: 80,
+            },
+            LedPattern::SpokenNamePulse {
+                color: ContactColor::Framboise,
+                secondary: None,
+                progress_pct: 60,
+                level_pct: 75,
+            },
+            LedPattern::PromptGuideCard {
+                progress_pct: 40,
+                level_pct: 70,
+            },
+            LedPattern::PromptUnknownCard {
+                progress_pct: 45,
+                level_pct: 65,
+            },
+            LedPattern::PromptNoMessage {
+                color: ContactColor::Ciel,
+                secondary: None,
+                progress_pct: 35,
+                level_pct: 70,
+            },
+            LedPattern::PromptWaitReply {
+                color: ContactColor::Coquelicot,
+                secondary: None,
+                progress_pct: 50,
+                level_pct: 80,
+            },
+            LedPattern::PromptMicMissing {
+                progress_pct: 25,
+                level_pct: 85,
+            },
+            LedPattern::SetupSuccess {
+                color: Some(ContactColor::Prairie),
+                secondary: None,
+                progress_pct: 55,
+                level_pct: 90,
+            },
+            LedPattern::SettingsVoice {
+                mode: SettingsVoiceKind::BleBlue,
+                color: None,
+                secondary: None,
+                level_pct: 80,
+            },
+            LedPattern::SettingsVoice {
+                mode: SettingsVoiceKind::NfcPairing,
+                color: Some(ContactColor::Mandarine),
+                secondary: None,
+                level_pct: 80,
+            },
+            LedPattern::SettingsVoice {
+                mode: SettingsVoiceKind::FactoryReset,
+                color: None,
+                secondary: None,
+                level_pct: 90,
+            },
+        ];
+
+        let mut animator = LedRingAnimator::new();
+        for p in patterns {
+            let px = animator.render_next(p);
+            assert_ne!(px, [[0, 0, 0]; NUM_LEDS], "pattern {p:?} rendered all black");
+        }
+        // Switching to IdleSleep crossfades smoothly instead of snapping immediately to zero
+        let first_sleep = animator.render_next(LedPattern::IdleSleep);
+        assert_ne!(first_sleep, [[0, 0, 0]; NUM_LEDS]);
+        for _ in 0..LedRingAnimator::CROSSFADE_FRAMES {
+            animator.render_next(LedPattern::IdleSleep);
+        }
+        assert_eq!(animator.render_next(LedPattern::IdleSleep), [[0, 0, 0]; NUM_LEDS]);
     }
 }

@@ -80,7 +80,7 @@ final class MacAudioEngine: @unchecked Sendable {
         return out
     }
 
-    func play(pcm: [Int16], sampleRate: Double = 24_000) {
+    func play(pcm: [Int16], sampleRate: Double = 24_000, volumePct: UInt8 = 100) {
         guard !pcm.isEmpty else { return }
         let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -92,9 +92,11 @@ final class MacAudioEngine: @unchecked Sendable {
             return
         }
         buffer.frameLength = AVAudioFrameCount(pcm.count)
+        let norm = Float(min(volumePct, 100)) / 100.0
+        let gain = pow(norm, 1.5)
         if let ch = buffer.floatChannelData?[0] {
             for i in 0..<pcm.count {
-                ch[i] = Float(pcm[i]) / 32_768.0
+                ch[i] = (Float(pcm[i]) / 32_768.0) * gain
             }
         }
         if !engine.isRunning {
@@ -103,5 +105,38 @@ final class MacAudioEngine: @unchecked Sendable {
         playerNode.stop()
         playerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
         playerNode.play()
+    }
+
+    func playClips(_ clips: [FfiAudioClip]) {
+        guard let last = clips.last else { return }
+        // Play each clip queued in the same tick sequentially; interrupts stale previous sound.
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        playerNode.stop()
+        for clip in clips {
+            guard !clip.pcmI16.isEmpty else { continue }
+            let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(clip.sampleRateHz),
+                channels: 1,
+                interleaved: false
+            )!
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(clip.pcmI16.count)) else {
+                continue
+            }
+            buffer.frameLength = AVAudioFrameCount(clip.pcmI16.count)
+            let norm = Float(min(clip.volumePct, 100)) / 100.0
+            let gain = pow(norm, 1.5)
+            if let ch = buffer.floatChannelData?[0] {
+                for i in 0..<clip.pcmI16.count {
+                    ch[i] = (Float(clip.pcmI16[i]) / 32_768.0) * gain
+                }
+            }
+            playerNode.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        }
+        if !last.pcmI16.isEmpty {
+            playerNode.play()
+        }
     }
 }

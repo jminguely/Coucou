@@ -61,9 +61,9 @@ final class LiveSimulatorStore: ObservableObject {
             refresh()
 
             tickTimer?.invalidate()
-            tickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            tickTimer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in
                 Task { @MainActor in
-                    self?.tickHalfSecond()
+                    self?.tickFrame()
                 }
             }
         } catch {
@@ -74,6 +74,10 @@ final class LiveSimulatorStore: ObservableObject {
     func refresh() {
         guard let box else { return }
         do {
+            let clips = try box.drainPendingAudio()
+            if !clips.isEmpty {
+                audio.playClips(clips)
+            }
             let snap = try box.snapshot()
             self.snapshot = snap
             if let companion {
@@ -85,9 +89,9 @@ final class LiveSimulatorStore: ObservableObject {
         }
     }
 
-    private func tickHalfSecond() {
+    private func tickFrame() {
         guard let box else { return }
-        try? box.tick(advanceMs: 500)
+        try? box.tick(advanceMs: 33)
         refresh()
     }
 
@@ -126,10 +130,31 @@ final class LiveSimulatorStore: ObservableObject {
         guard let box else { return }
         do {
             if let playback = try box.pressGreen() {
-                audio.play(pcm: playback.pcmI16, sampleRate: Double(playback.sampleRateHz))
                 statusBanner = "Lecture sur la boîte : vocal de \(playback.speakerName)"
             } else {
-                statusBanner = "Aucun message à écouter sur la boîte."
+                statusBanner = "Écouter appuyé (sans message non lu ou carte inconnue)."
+            }
+            refresh()
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+    }
+
+    func setWaitForReplyBeforeNext(_ enabled: Bool) {
+        guard let box else { return }
+        try? box.setWaitForReplyBeforeNext(enabled: enabled)
+        refresh()
+    }
+
+    func tapUnknownNfcCard() {
+        guard let box else { return }
+        do {
+            if activeCardUid == "04INCONNUE99" {
+                try box.removeNfcCard()
+                activeCardUid = nil
+            } else {
+                try box.placeNfcCard(uid: "04INCONNUE99")
+                activeCardUid = "04INCONNUE99"
             }
             refresh()
         } catch {
@@ -338,11 +363,13 @@ struct LiveSimulatorWorkspaceView: View {
                     .foregroundStyle(snap.wifiOnline ? .green : .orange)
                 }
 
-                // Real 12× WS2812B LED Ring driven by Rust `LedRingHal`
+                // Real 12× WS2812B LED Ring driven by Rust `ws2812_spi::LedRingAnimator`
                 ZStack {
                     ForEach(0..<12, id: \.self) { i in
+                        let c = ledDotColor(for: snap.led, index: i)
                         Circle()
-                            .fill(ledDotColor(for: snap.led, index: i))
+                            .fill(c)
+                            .shadow(color: c.opacity(0.65), radius: 6)
                             .frame(width: 14, height: 14)
                             .offset(y: -60)
                             .rotationEffect(.degrees(Double(i) * 30))
@@ -645,6 +672,22 @@ struct LiveSimulatorWorkspaceView: View {
                         )
                     )
 
+                    Toggle(
+                        "1 message avant réponse",
+                        isOn: Binding(
+                            get: { snap.waitForReplyBeforeNext },
+                            set: { store.setWaitForReplyBeforeNext($0) }
+                        )
+                    )
+
+                    Button { store.tapUnknownNfcCard() } label: {
+                        Label(
+                            store.activeCardUid == "04INCONNUE99" ? "Retirer carte inconnue" : "Tester carte NFC inconnue",
+                            systemImage: "questionmark.circle"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+
                     Button { store.triggerBleCombo() } label: {
                         Label("Simuler Rouge + Vert 5 s (BLE)", systemImage: "antenna.radiowaves.left.and.right")
                             .frame(maxWidth: .infinity)
@@ -662,12 +705,19 @@ struct LiveSimulatorWorkspaceView: View {
     }
 
     private func ledDotColor(for led: FfiLedVisualState, index: Int) -> Color {
-        if led.patternName == "ble_confirm_duo", let left = led.sasLeft, let right = led.sasRight {
-            return index < 6 ? sasSwiftColor(right) : sasSwiftColor(left)
-        }
-        if let primary = led.color, let sec = led.secondaryColor, sec != primary,
-           ["card_selected", "color_preview", "unread_pulse", "nfc_pairing"].contains(led.patternName) {
-            return index < 6 ? swiftColor(primary) : swiftColor(sec)
+        if index < led.pixelsRgb.count {
+            let packed = led.pixelsRgb[index]
+            let r = Double((packed >> 16) & 0xFF) / 255.0
+            let g = Double((packed >> 8) & 0xFF) / 255.0
+            let b = Double(packed & 0xFF) / 255.0
+            // Subtle dim chassis baseline so unlit LED holes remain visible on screen
+            let level = Double(max(led.brightnessPct, 12)) / 35.0
+            let scale = min(max(level, 0.35), 1.15)
+            return Color(
+                red: max(0.06, min(1.0, r * scale)),
+                green: max(0.06, min(1.0, g * scale)),
+                blue: max(0.06, min(1.0, b * scale))
+            )
         }
         return ringColor(for: led)
     }

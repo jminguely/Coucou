@@ -133,6 +133,17 @@ struct BoxDetailView: View {
         )
     }
 
+    private var waitForReplyBinding: Binding<Bool> {
+        Binding(
+            get: { box?.waitForReplyBeforeNext ?? false },
+            set: { newVal in
+                guard let idx = store.managedBoxes.firstIndex(where: { $0.id == boxID }) else { return }
+                store.managedBoxes[idx].waitForReplyBeforeNext = newVal
+                persistBoxSettings()
+            }
+        )
+    }
+
     private func persistBoxSettings() {
         guard let box else { return }
         if let port = box.simPort {
@@ -142,7 +153,8 @@ struct BoxDetailView: View {
                     port: port,
                     maxVolumePct: Int(box.maxVolumePct),
                     quietStartMin: box.quietStartHour * 60 + box.quietStartMinute,
-                    quietEndMin: box.quietEndHour * 60 + box.quietEndMinute
+                    quietEndMin: box.quietEndHour * 60 + box.quietEndMinute,
+                    waitForReplyBeforeNext: box.waitForReplyBeforeNext
                 )
             }
             #else
@@ -295,6 +307,19 @@ struct BoxDetailView: View {
                         Text("Volume et heures calmes")
                     } footer: {
                         Text("Pendant les heures calmes, l’anneau LED reste complètement éteint et les nouveaux messages attendent le matin sans sonner.")
+                    }
+
+                    Section {
+                        Toggle(isOn: waitForReplyBinding) {
+                            Label("1 message avant réponse", systemImage: "hourglass")
+                                .foregroundStyle(CoucouTheme.inkPrimary)
+                        }
+                        .tint(CoucouTheme.listenGreenFill)
+                        .listRowBackground(CoucouTheme.surface)
+                    } header: {
+                        Text("Rythme des échanges")
+                    } footer: {
+                        Text("Quand cette option est activée, l’enfant peut envoyer 1 seul message par contact tant que celui-ci n’a pas répondu.")
                     }
 
                     Section("Connexion") {
