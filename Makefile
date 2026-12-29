@@ -79,13 +79,13 @@ security-check:
 release-ios-check:
 	./scripts/release-ios-check.sh
 
-## Archive iOS locally without uploading to TestFlight (dry-run)
+## Archive iOS locally without uploading to TestFlight (dry-run; optional VERSION=X.Y.Z or BUMP=patch|minor|major|none)
 release-ios-dry:
-	./scripts/release-ios.sh --no-publish --yes
+	./scripts/release-ios.sh --no-publish --yes $(if $(VERSION),--version $(VERSION)) $(if $(BUMP),--bump $(BUMP))
 
-## Upload a new iOS build to TestFlight (Helvet release pipeline)
+## Upload a new iOS build to TestFlight (auto-bumps patch + build; optional VERSION=X.Y.Z or BUMP=patch|minor|major|none)
 release-ios:
-	./scripts/release-ios.sh
+	./scripts/release-ios.sh $(if $(VERSION),--version $(VERSION)) $(if $(BUMP),--bump $(BUMP))
 
 ## Clean local build artifacts
 clean:

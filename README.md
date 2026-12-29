@@ -54,4 +54,5 @@ make dev-ios          # Régénérer et ouvrir companion/ios/Coucou.xcodeproj
 make release-pi-dry   # Signer et vérifier une release OTA Pi 3B en local
 make release-pi       # Publier une release OTA Pi 3B (auto-bump patch si le tag existe ; options BUMP=minor|major|patch ou VERSION=X.Y.Z)
 make release-ios-dry  # Archiver l’app iOS localement sans uploader sur TestFlight
+make release-ios      # Publier sur TestFlight (auto-bump patch + build ; options BUMP=minor|major|patch|none ou VERSION=X.Y.Z)
 ```

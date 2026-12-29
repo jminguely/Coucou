@@ -2,15 +2,15 @@
 set -euo pipefail
 
 # Helvet iOS — one-command TestFlight release:
-#   test → bump build (and optional version) → xcodegen → archive (iOS) → upload to TestFlight → commit & push.
+#   test → bump version & build → xcodegen → archive (iOS) → upload to TestFlight → commit & push.
 #
 #   ./scripts/release-ios.sh [options]
 #   Options:
-#     --bump patch|minor|major   also bump MARKETING_VERSION
-#     --version X.Y[.Z]          set explicit MARKETING_VERSION
-#     --yes                      skip the confirmation prompt
-#     --skip-tests               skip running TEST_CMD
-#     --no-publish               archive into dist/ without uploading or committing/pushing
+#     --bump patch|minor|major|none   bump MARKETING_VERSION (default: patch; 'none' bumps build only)
+#     --version X.Y[.Z]               set explicit MARKETING_VERSION
+#     --yes                           skip the confirmation prompt
+#     --skip-tests                    skip running TEST_CMD
+#     --no-publish                    archive into dist/ without uploading or committing/pushing
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
@@ -52,12 +52,18 @@ CUR_VERSION="$(project_setting MARKETING_VERSION)"
 CUR_BUILD="$(project_setting CURRENT_PROJECT_VERSION)"
 [[ -n "$CUR_VERSION" && -n "$CUR_BUILD" ]] || die "Could not read MARKETING_VERSION / CURRENT_PROJECT_VERSION from $IOS_DIR/project.yml"
 
+if [[ -n "$EXPLICIT_VERSION" && -n "$BUMP_KIND" ]]; then
+  die "Cannot combine --version and --bump."
+fi
+
 if [[ -n "$EXPLICIT_VERSION" ]]; then
   VERSION="${EXPLICIT_VERSION#v}"
+elif [[ "$BUMP_KIND" == "none" ]]; then
+  VERSION="$CUR_VERSION"
 elif [[ -n "$BUMP_KIND" ]]; then
   VERSION="$(bump_semver "$CUR_VERSION" "$BUMP_KIND")"
 else
-  VERSION="$CUR_VERSION"
+  VERSION="$(bump_semver "$CUR_VERSION" patch)"
 fi
 BUILD=$((CUR_BUILD + 1))
 
