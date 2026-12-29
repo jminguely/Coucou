@@ -41,13 +41,13 @@ build-image:
 ota-keygen:
 	./scripts/ota-keygen.sh
 
-## Cross-compile, sign manifest.json, and verify OTA release locally without publishing
+## Cross-compile, sign manifest.json, and verify OTA release locally without publishing (optional VERSION=X.Y.Z or BUMP=patch|minor|major)
 release-pi-dry:
-	./scripts/release-pi-ota.sh --dry-run
+	./scripts/release-pi-ota.sh --dry-run $(if $(VERSION),--version $(VERSION)) $(if $(BUMP),--bump $(BUMP))
 
-## Cross-compile, sign manifest.json, and publish Raspberry Pi 3B OTA release to GitHub Releases
+## Cross-compile, sign manifest.json, and publish Raspberry Pi 3B OTA release (auto-bumps patch if tag exists; optional VERSION=X.Y.Z or BUMP=patch|minor|major)
 release-pi:
-	./scripts/release-pi-ota.sh
+	./scripts/release-pi-ota.sh $(if $(VERSION),--version $(VERSION)) $(if $(BUMP),--bump $(BUMP))
 
 ## Run workshop QA, print A6 underside QR PDF sticker, and optionally lock down a new box
 manufacture-box:

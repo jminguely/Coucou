@@ -52,5 +52,6 @@ make build-image      # Générer une image SD 3 partitions (.img.xz) via Docker
 make sim              # Lancer le simulateur matériel macOS
 make dev-ios          # Régénérer et ouvrir companion/ios/Coucou.xcodeproj
 make release-pi-dry   # Signer et vérifier une release OTA Pi 3B en local
+make release-pi       # Publier une release OTA Pi 3B (auto-bump patch si le tag existe ; options BUMP=minor|major|patch ou VERSION=X.Y.Z)
 make release-ios-dry  # Archiver l’app iOS localement sans uploader sur TestFlight
 ```
