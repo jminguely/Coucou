@@ -51,3 +51,34 @@ targets:
           - "-framework Security"
           - "-framework SystemConfiguration"
           - "-lresolv"
+
+  CoucouUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: CoucouIOS
+    settings:
+      base:
+        PRODUCT_NAME: CoucouUITests
+        PRODUCT_BUNDLE_IDENTIFIER: ch.helvet.coucou.ios.uitests
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        TEST_TARGET_NAME: CoucouIOS
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  CoucouIOS:
+    build:
+      targets:
+        CoucouIOS: all
+        CoucouUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CoucouUITests
+    archive:
+      config: Release

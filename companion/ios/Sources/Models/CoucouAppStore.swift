@@ -95,6 +95,7 @@ public final class CoucouAppStore {
     public var managedBoxes: [ManagedCoucouBox] = []
     public var conversations: [FamilyContactItem] = []
     public var lastSyncError: String?
+    public var isQASeeded: Bool = false
 
     /// Human-readable iOS app version & build number (e.g. `v0.1.0 (build 5)`).
     public var appVersionLabel: String {
@@ -137,6 +138,19 @@ public final class CoucouAppStore {
     }
 
     public init() {
+        #if DEBUG
+        let qa = HelvetQALaunchConfig.current
+        if qa.isSeeded {
+            self.isQASeeded = true
+            CoucouQAFixtures.applySeed(to: self)
+            return
+        }
+        if qa.isEmpty {
+            self.isQASeeded = true
+            self.hasCompletedOnboarding = false
+            return
+        }
+        #endif
         restorePersistedProfileIfAny()
     }
 
@@ -1446,6 +1460,7 @@ public final class CoucouAppStore {
 
     /// Foreground auto-sync loop: keeps messages & delivery states live every 5 seconds while the app is open.
     public func runForegroundAutoSyncLoop() async {
+        guard !isQASeeded else { return }
         while !Task.isCancelled {
             await syncAll()
             try? await Task.sleep(for: .seconds(5))
@@ -1464,6 +1479,7 @@ public final class CoucouAppStore {
     /// Returns the number of newly arrived incoming voice messages detected during this sync.
     @discardableResult
     public func syncAll(awaitNotifications: Bool = false) async -> Int {
+        guard !isQASeeded else { return 0 }
         guard !isSyncing else { return 0 }
         isSyncing = true
         defer { isSyncing = false }

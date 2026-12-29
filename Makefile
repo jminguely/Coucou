@@ -1,4 +1,4 @@
-.PHONY: help doctor dev-ios sim branding build-core build-apple build-pi build-image ota-keygen release-pi release-pi-dry manufacture-box test test-e2e security-check clean release-ios-check release-ios release-ios-dry
+.PHONY: help doctor dev-ios sim branding build-core build-apple build-pi build-image ota-keygen release-pi release-pi-dry manufacture-box test test-e2e qa qa-full sim-seed security-check clean release-ios-check release-ios release-ios-dry
 
 .DEFAULT_GOAL := help
 PROFILE ?= prod
@@ -64,6 +64,18 @@ test:
 ## Run multi-node E2E integration tests over real localhost iroh
 test-e2e:
 	export PATH="$$HOME/.cargo/bin:$$PATH" && cargo test --workspace --test e2e
+
+## Run fast Visual QA & UI tour (iPhone Light + Dark) into dist/qa/latest/
+qa:
+	./scripts/qa.sh --fast $(if $(OPEN),--open)
+
+## Run full Visual QA matrix (iPhone Light/Dark/XXL + iPad)
+qa-full:
+	./scripts/qa.sh --full $(if $(OPEN),--open)
+
+## Boot iPhone Simulator with isolated stress-test seed data for manual inspection
+sim-seed:
+	./scripts/qa.sh --sim-seed
 
 ## Run strict clippy, adversarial Red Team security suite, and cargo audit (if installed)
 security-check:

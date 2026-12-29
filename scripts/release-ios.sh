@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Helvet iOS — one-command TestFlight release:
-#   test → bump version & build → xcodegen → archive (iOS) → upload to TestFlight → commit & push.
+#   test → Visual QA gate → bump version & build → xcodegen → archive (iOS) → upload to TestFlight → commit & push.
 #
 #   ./scripts/release-ios.sh [options]
 #   Options:
@@ -10,24 +10,36 @@ set -euo pipefail
 #     --version X.Y[.Z]               set explicit MARKETING_VERSION
 #     --yes                           skip the confirmation prompt
 #     --skip-tests                    skip running TEST_CMD
+#     --skip-qa                       skip Visual QA pre-release gate
 #     --no-publish                    archive into dist/ without uploading or committing/pushing
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-ASSUME_YES=0; RUN_TESTS=1; PUBLISH=1
+ASSUME_YES=0; RUN_TESTS=1; RUN_QA=1; PUBLISH=1
 BUMP_KIND=""; EXPLICIT_VERSION=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bump) BUMP_KIND="${2:?--bump requires patch|minor|major}"; shift 2 ;;
+    --bump) BUMP_KIND="${2:?--bump requires patch|minor|major|none}"; shift 2 ;;
     --version) EXPLICIT_VERSION="${2:?--version requires a version}"; shift 2 ;;
     --yes) ASSUME_YES=1; shift ;;
     --skip-tests) RUN_TESTS=0; shift ;;
+    --skip-qa) RUN_QA=0; shift ;;
     --no-publish) PUBLISH=0; shift ;;
-    -h|--help) sed -n '3,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,14p' "$0"; exit 0 ;;
     *) die "Unknown option: $1" ;;
   esac
 done
+
+if [[ -n "$EXPLICIT_VERSION" && -n "$BUMP_KIND" ]]; then
+  die "Cannot combine --version and --bump."
+fi
+if [[ -n "$BUMP_KIND" ]]; then
+  case "$BUMP_KIND" in
+    patch|minor|major|none) ;;
+    *) die "Invalid bump kind: $BUMP_KIND (expected patch, minor, major, or none)" ;;
+  esac
+fi
 
 cd "$REPO_ROOT"
 load_asc_config
@@ -44,17 +56,13 @@ else
   command -v xcodebuild >/dev/null || die "xcodebuild not found"
 fi
 
-TEAM_ID="$(project_setting DEVELOPMENT_TEAM)"
+TEAM_ID="$(read_team_id)"
 [[ -n "$TEAM_ID" ]] || die "Could not read DEVELOPMENT_TEAM from $IOS_DIR/project.yml"
 
 # --- 2. Version & Build ------------------------------------------------------------------------
 CUR_VERSION="$(project_setting MARKETING_VERSION)"
 CUR_BUILD="$(project_setting CURRENT_PROJECT_VERSION)"
 [[ -n "$CUR_VERSION" && -n "$CUR_BUILD" ]] || die "Could not read MARKETING_VERSION / CURRENT_PROJECT_VERSION from $IOS_DIR/project.yml"
-
-if [[ -n "$EXPLICIT_VERSION" && -n "$BUMP_KIND" ]]; then
-  die "Cannot combine --version and --bump."
-fi
 
 if [[ -n "$EXPLICIT_VERSION" ]]; then
   VERSION="${EXPLICIT_VERSION#v}"
@@ -76,12 +84,19 @@ fi
 DIST="$REPO_ROOT/dist/ios-$VERSION-$BUILD"
 rm -rf "$DIST"; mkdir -p "$DIST"
 
-# --- 3. Tests ----------------------------------------------------------------------------------
+# --- 3. Tests & Visual QA Gate -----------------------------------------------------------------
 if [[ "$RUN_TESTS" -eq 1 && -n "$TEST_CMD" ]]; then
   info "[1/5] Running tests ($TEST_CMD)..."
   eval "$TEST_CMD"
 else
   info "[1/5] Skipping tests"
+fi
+
+if [[ "$RUN_QA" -eq 1 && -x "$SCRIPT_DIR/qa.sh" ]]; then
+  info "[1.5/5] Running Visual QA gate (pass SKIP_QA=1 to skip)..."
+  "$SCRIPT_DIR/qa.sh" --fast
+else
+  info "[1.5/5] Skipping Visual QA gate"
 fi
 
 # --- 4. Bump version/build & regenerate Xcode project ------------------------------------------
@@ -99,6 +114,7 @@ trap restore_project_yml EXIT
 
 sed -i '' -E "s/^([[:space:]]*MARKETING_VERSION:).*/\1 \"$VERSION\"/" "$PROJECT_YML"
 sed -i '' -E "s/^([[:space:]]*CURRENT_PROJECT_VERSION:).*/\1 \"$BUILD\"/" "$PROJECT_YML"
+run_pre_build_hook
 (cd "$IOS_ROOT" && xcodegen generate >/dev/null)
 
 # --- 5. Archive --------------------------------------------------------------------------------

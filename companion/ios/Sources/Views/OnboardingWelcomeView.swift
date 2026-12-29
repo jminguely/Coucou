@@ -28,6 +28,7 @@ struct OnboardingWelcomeView: View {
                             .font(.largeTitle.bold())
                             .fontDesign(.rounded)
                             .foregroundStyle(CoucouTheme.inkPrimary)
+                            .accessibilityIdentifier("helvet.onboarding.welcome")
 
                         Text("Des messages vocaux doux et chiffrés, directement entre vos téléphones et les boîtes de la famille. Sans compte et sans serveur.")
                             .font(.body)

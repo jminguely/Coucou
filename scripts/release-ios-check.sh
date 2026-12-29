@@ -26,7 +26,7 @@ else
   FAILED=1
 fi
 
-TEAM_ID="$(project_setting DEVELOPMENT_TEAM)"
+TEAM_ID="$(read_team_id)"
 if [[ -n "$TEAM_ID" ]]; then
   ok "DEVELOPMENT_TEAM set ($TEAM_ID)"
 else

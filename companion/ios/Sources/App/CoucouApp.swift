@@ -6,7 +6,13 @@ struct CoucouApp: App {
     @State private var store = CoucouAppStore()
 
     init() {
+        #if DEBUG
+        if !HelvetQALaunchConfig.current.isActive {
+            CoucouNotificationManager.shared.configure()
+        }
+        #else
         CoucouNotificationManager.shared.configure()
+        #endif
     }
 
     var body: some Scene {
@@ -19,10 +25,19 @@ struct CoucouApp: App {
                 }
             }
             .tint(CoucouTheme.inkPrimary)
+            .preferredColorScheme(qaPreferredColorScheme)
         }
         .backgroundTask(.appRefresh(CoucouNotificationManager.backgroundRefreshTaskID)) {
             await store.performBackgroundSync()
             CoucouNotificationManager.shared.scheduleBackgroundRefresh()
         }
+    }
+
+    private var qaPreferredColorScheme: ColorScheme? {
+        #if DEBUG
+        return HelvetQALaunchConfig.current.preferredColorScheme
+        #else
+        return nil
+        #endif
     }
 }

@@ -13,11 +13,14 @@ struct MainTabView: View {
             CoucouHomeView(store: store)
         }
         .task {
-            CoucouNotificationManager.shared.requestAuthorizationIfNeeded()
-            CoucouNotificationManager.shared.scheduleBackgroundRefresh()
-            await store.runForegroundAutoSyncLoop()
+            if !store.isQASeeded {
+                CoucouNotificationManager.shared.requestAuthorizationIfNeeded()
+                CoucouNotificationManager.shared.scheduleBackgroundRefresh()
+                await store.runForegroundAutoSyncLoop()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
+            guard !store.isQASeeded else { return }
             if phase == .active {
                 Task { await store.syncAll() }
             } else if phase == .background {
@@ -55,7 +58,7 @@ struct CoucouHomeView: View {
                     homeBrandHeader
 
                     LazyVStack(spacing: 14) {
-                        ForEach(store.conversations) { contact in
+                        ForEach(Array(store.conversations.enumerated()), id: \.element.id) { index, contact in
                             let isAdminBox = store.managedBoxes.contains(where: { $0.id == contact.id })
                             NavigationLink {
                                 ConversationView(store: store, contactID: contact.id)
@@ -63,6 +66,7 @@ struct CoucouHomeView: View {
                                 CoucouConversationCard(contact: contact, isAdminBox: isAdminBox)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("helvet.home.card.\(index)")
                             .contextMenu {
                                 Button(role: .destructive) {
                                     contactPendingDelete = contact
@@ -124,6 +128,7 @@ struct CoucouHomeView: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Ajouter une boîte ou une invitation")
+                .accessibilityIdentifier("helvet.home.addMenu")
             }
         }
         .confirmationDialog(
