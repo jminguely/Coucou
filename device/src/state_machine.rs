@@ -884,8 +884,8 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
 
                 match self.state {
                     BoxState::Idle => {
-                        // Without a card placed: play next unread message, or do NOTHING at all
-                        // (zero sound, zero LED change, no replay of old read messages).
+                        // Without a card placed: play next unread message, or play a gentle
+                        // voice reminder ("Pas de nouveau message. Pose une carte pour réécouter.").
                         let peer_filter = self.live_unread_alert.map(|(sender, _, _)| sender);
                         if let Some(action) =
                             self.play_unread_only(peer_filter, now, &settings, brightness)?
@@ -1554,7 +1554,18 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
     ) -> coucou_core::Result<Option<BoxAction>> {
         let unread = self.store.list_unread_inbox(peer_filter.as_ref())?;
         let Some(msg) = unread.into_iter().next() else {
-            // No card placed and no unread message: complete no-op (zero audio, zero LED change).
+            // No card placed and no unread message: gentle voice reminder + warm-white exhale
+            // (never replays an old read message).
+            self.trigger_prompt_with_anim(
+                SystemPrompt::PasDeNouveauMessage,
+                PromptAnimKind::PromptNoMessage {
+                    color: ContactColor::Neige,
+                    secondary: None,
+                },
+                now_ms,
+                settings,
+                brightness,
+            );
             return Ok(None);
         };
         self.play_message(msg, peer_filter.is_none(), now_ms, settings, brightness)
@@ -2408,23 +2419,31 @@ mod tests {
     }
 
     #[test]
-    fn green_without_card_and_no_unread_is_complete_noop() -> coucou_core::Result<()> {
+    fn green_without_card_and_no_unread_plays_gentle_prompt() -> coucou_core::Result<()> {
         let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
         // Daytime boot played ChimeStartup
         assert_eq!(
             ctrl.audio().calls.first(),
             Some(&AudioCall::Prompt(SystemPrompt::ChimeStartup))
         );
-        let base_audio_len = ctrl.audio().calls.len();
-        let base_led_len = ctrl.leds().history.len();
 
-        // 1. Empty inbox + Idle + Green -> ZERO audio, ZERO LED change
+        // 1. Empty inbox + Idle + Green -> gentle voice prompt + warm-white PromptNoMessage
         assert!(ctrl.handle(BoxEvent::GreenPressed)?.is_empty());
         ctrl.handle(BoxEvent::GreenReleased)?;
-        assert_eq!(ctrl.audio().calls.len(), base_audio_len);
-        assert_eq!(ctrl.leds().history.len(), base_led_len);
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::PasDeNouveauMessage))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptNoMessage {
+                color: ContactColor::Neige,
+                secondary: None,
+                ..
+            })
+        ));
 
-        // 2. Inbox has ONLY already-read message + Idle + Green -> STILL ZERO audio, ZERO LED change
+        // 2. Inbox has ONLY already-read message + Idle + Green -> still plays PasDeNouveauMessage (never replays old msg)
         let msg_id = Uuid::now_v7();
         ctrl.store_mut().store_inbox_message(
             msg_id,
@@ -2437,8 +2456,18 @@ mod tests {
         ctrl.store_mut().mark_inbox_played(msg_id, 1_700_000_010)?;
         assert!(ctrl.handle(BoxEvent::GreenPressed)?.is_empty());
         ctrl.handle(BoxEvent::GreenReleased)?;
-        assert_eq!(ctrl.audio().calls.len(), base_audio_len);
-        assert_eq!(ctrl.leds().history.len(), base_led_len);
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::PasDeNouveauMessage))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::PromptNoMessage {
+                color: ContactColor::Neige,
+                secondary: None,
+                ..
+            })
+        ));
 
         // 3. With a card placed and NO messages for a contact -> plays PasDeMessage + PromptNoMessage
         let papa = DeviceIdentity::generate();

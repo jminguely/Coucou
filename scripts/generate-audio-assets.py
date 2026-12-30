@@ -598,6 +598,16 @@ VOICE_PROMPTS: list[tuple[str, str, list[tuple[float, str, float, float, str]], 
         0.35,
     ),
     (
+        "prompt_pas_de_nouveau_message",
+        "Pas de nouveau message. Pose une carte pour réécouter.",
+        [
+            (0.00, "G5", 0.22, 0.76, "rhodes"),
+            (0.10, "E5", 0.22, 0.74, "rhodes"),
+            (0.20, "D5", 0.26, 0.70, "celesta"),
+        ],
+        0.40,
+    ),
+    (
         "prompt_attends_reponse",
         "Attends la réponse avant d'envoyer un autre message.",
         [

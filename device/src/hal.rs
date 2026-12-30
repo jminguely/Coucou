@@ -130,6 +130,7 @@ pub enum SystemPrompt {
     PoseUneCarte,
     CarteInconnue,
     PasDeMessage,
+    PasDeNouveauMessage,
     AttendsReponse,
     MicroAbsent,
     ModeReglageActive,

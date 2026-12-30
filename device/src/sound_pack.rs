@@ -47,6 +47,8 @@ const CCAD_CARD_ACCENT_NEIGE: &[u8] = include_bytes!("../assets/audio/ccad/card_
 const CCAD_POSE_UNE_CARTE: &[u8] = include_bytes!("../assets/audio/ccad/prompt_pose_une_carte.ccad");
 const CCAD_CARTE_INCONNUE: &[u8] = include_bytes!("../assets/audio/ccad/prompt_carte_inconnue.ccad");
 const CCAD_PAS_DE_MESSAGE: &[u8] = include_bytes!("../assets/audio/ccad/prompt_pas_de_message.ccad");
+const CCAD_PAS_DE_NOUVEAU_MESSAGE: &[u8] =
+    include_bytes!("../assets/audio/ccad/prompt_pas_de_nouveau_message.ccad");
 const CCAD_ATTENDS_REPONSE: &[u8] =
     include_bytes!("../assets/audio/ccad/prompt_attends_reponse.ccad");
 const CCAD_MICRO_ABSENT: &[u8] = include_bytes!("../assets/audio/ccad/prompt_micro_absent.ccad");
@@ -115,6 +117,10 @@ fn asset_for(prompt: SystemPrompt) -> &'static DecodedAsset {
         SystemPrompt::PasDeMessage => {
             static A: OnceLock<DecodedAsset> = OnceLock::new();
             A.get_or_init(|| DecodedAsset::from_ccad(CCAD_PAS_DE_MESSAGE))
+        }
+        SystemPrompt::PasDeNouveauMessage => {
+            static A: OnceLock<DecodedAsset> = OnceLock::new();
+            A.get_or_init(|| DecodedAsset::from_ccad(CCAD_PAS_DE_NOUVEAU_MESSAGE))
         }
         SystemPrompt::AttendsReponse => {
             static A: OnceLock<DecodedAsset> = OnceLock::new();
@@ -278,6 +284,7 @@ mod tests {
             SystemPrompt::PoseUneCarte,
             SystemPrompt::CarteInconnue,
             SystemPrompt::PasDeMessage,
+            SystemPrompt::PasDeNouveauMessage,
             SystemPrompt::AttendsReponse,
             SystemPrompt::MicroAbsent,
             SystemPrompt::ModeReglageActive,
