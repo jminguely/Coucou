@@ -334,22 +334,35 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
             progress_pct,
             level_pct,
         } => {
-            // Symmetrical 12h->6h opening during first 25%, then living voice-modulated halo
+            // Symmetrical 12h->6h opening during first 22%, then living chime+delay+voice shimmer!
+            // For duotone cards, primary half leads first and secondary half blooms during the harmonic accent.
             let primary = color.led_rgb();
             let sec = secondary.filter(|&c| c != color).map(ContactColor::led_rgb);
             let p = f64::from(progress_pct.min(100)) / 100.0;
-            let reveal = if p < 0.25 { p / 0.25 } else { 1.0 };
+            let reveal = if p < 0.22 { p / 0.22 } else { 1.0 };
             let reach = reveal * 6.5;
-            let voice_amp = 0.55 + 0.45 * (f64::from(level_pct.min(100)) / 100.0);
+            let env = f64::from(level_pct.min(100)) / 100.0;
+            let voice_amp = 0.42 + 0.58 * env;
             for (i, px) in pixels.iter_mut().enumerate() {
                 let dist_from_top = circular_dist(i as f64, 0.0);
                 let lit = (reach - dist_from_top).clamp(0.0, 1.2) / 1.2;
                 if lit > 0.0 {
                     let angle = (i as f64) * (2.0 * PI / NUM_LEDS as f64);
-                    let ripple = 0.84 + 0.16 * (angle * 2.0 - t * 4.2).sin();
+                    let ripple = 0.80 + 0.20 * (angle * 2.0 - t * 5.0).sin();
+                    let half_emphasis = if sec.is_some() {
+                        if i < NUM_LEDS / 2 {
+                            if p < 0.42 { 1.0 } else { 0.82 + 0.18 * env }
+                        } else if p < 0.25 {
+                            0.55
+                        } else {
+                            0.85 + 0.15 * env
+                        }
+                    } else {
+                        1.0
+                    };
                     *px = scale_rgb(
                         pixel_color_for_half(i, primary, sec),
-                        (lit * voice_amp * ripple).clamp(0.0, 1.0),
+                        (lit * voice_amp * ripple * half_emphasis).clamp(0.0, 1.0),
                     );
                 }
             }
@@ -433,19 +446,20 @@ pub fn render_pattern_pixels(pattern: LedPattern, frame_idx: usize) -> [[u8; 3];
             progress_pct,
             level_pct,
         } => {
-            // Warm-white gentle clockwise invitation sweep modulated by voice envelope
+            // Warm-white inviting clockwise sweep + bright shimmer synced to earcon & voice prompt
             let p = f64::from(progress_pct.min(100)) / 100.0;
-            let amp = 0.45 + 0.55 * (f64::from(level_pct.min(100)) / 100.0);
-            let head = (p * NUM_LEDS as f64 * 2.0).rem_euclid(NUM_LEDS as f64);
-            let env = if p > 0.85 {
-                ((1.0 - p) / 0.15).clamp(0.0, 1.0)
+            let env_lvl = f64::from(level_pct.min(100)) / 100.0;
+            let amp = 0.48 + 0.52 * env_lvl;
+            let head = (p * NUM_LEDS as f64 * 2.5).rem_euclid(NUM_LEDS as f64);
+            let fade = if p > 0.88 {
+                ((1.0 - p) / 0.12).clamp(0.0, 1.0)
             } else {
                 1.0
             };
             for (i, px) in pixels.iter_mut().enumerate() {
                 let d = circular_dist(i as f64, head);
-                let wave = (1.0 - (d / 4.2).min(1.0)).powf(1.3);
-                *px = scale_rgb(SOFT_WHITE_RGB, (0.18 + 0.72 * wave) * amp * env);
+                let wave = (1.0 - (d / 4.5).min(1.0)).powf(1.25);
+                *px = scale_rgb(SOFT_WHITE_RGB, (0.24 + 0.76 * wave) * amp * fade);
             }
         }
 

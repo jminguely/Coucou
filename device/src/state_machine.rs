@@ -26,7 +26,9 @@ use uuid::Uuid;
 use crate::hal::{
     AudioHal, BleHal, ClockHal, LedPattern, LedRingHal, SettingsVoiceKind, SystemPrompt,
 };
-use crate::sound_pack::{prompt_duration_ms, prompt_pcm, prompt_waveform_peaks};
+use crate::sound_pack::{
+    card_signature_pcm, prompt_duration_ms, prompt_pcm, prompt_waveform_peaks,
+};
 
 pub const NFC_GRACE_MS: u64 = 20_000;
 pub const QUICK_REPLY_MS: u64 = 15_000;
@@ -620,28 +622,25 @@ impl<L: LedRingHal, A: AudioHal, B: BleHal, C: ClockHal> CoucouBoxController<L, 
                             color: peer.color,
                             secondary: peer.secondary_color,
                         };
+                        let sig = card_signature_pcm(peer.color, peer.secondary_color);
                         if let Ok(Some(raw)) = self.store.read_spoken_label(&peer.node_id)
-                            && let Some(label_pcm) = decode_audio_pcm_v1(&raw)
+                            && let Some(mut label_pcm) = decode_audio_pcm_v1(&raw)
                             && !label_pcm.is_empty()
                         {
-                            // Play light glassy DS card tap right before the contact's spoken name.
-                            let tap = prompt_pcm(SystemPrompt::ChimeCardTap);
-                            let pause_samples = (SAMPLE_RATE_HZ as usize * 70) / 1000;
+                            // Keep full musical reverb/delay on the color signature and apply
+                            // speech-clarity EQ strictly to the parent's spoken name.
+                            coucou_core::audio::apply_voice_clarity_eq_i16(&mut label_pcm);
+                            let pause_samples = (SAMPLE_RATE_HZ as usize * 60) / 1000;
                             let mut combined =
-                                Vec::with_capacity(tap.len() + pause_samples + label_pcm.len());
-                            combined.extend_from_slice(tap);
-                            combined.resize(tap.len() + pause_samples, 0);
+                                Vec::with_capacity(sig.len() + pause_samples + label_pcm.len());
+                            combined.extend_from_slice(&sig);
+                            combined.resize(sig.len() + pause_samples, 0);
                             combined.extend_from_slice(&label_pcm);
-                            self.audio.play_voice_pcm(&combined, vol);
+                            self.audio.play_jingle_pcm(&combined, vol);
                             self.start_custom_prompt_anim(kind, &combined, now, brightness);
                         } else {
-                            self.audio.play_spoken_name(&peer.node_id, vol);
-                            self.start_prompt_anim_from_asset(
-                                SystemPrompt::ChimeSpokenFallback,
-                                kind,
-                                now,
-                                brightness,
-                            );
+                            self.audio.play_jingle_pcm(&sig, vol);
+                            self.start_custom_prompt_anim(kind, &sig, now, brightness);
                         }
                     } else {
                         self.active_prompt_anim = None;
@@ -2147,13 +2146,13 @@ mod tests {
             Some(&AudioCall::PlayVoice(expected_combined_len))
         );
 
-        // Card tap plays [ChimeCardTap] + [70 ms silence] + [spoken label]
+        // Card tap plays [card_signature_pcm(Neige, None)] + [60 ms silence] + [spoken label]
         ctrl.handle(BoxEvent::NfcCardPresent {
             uid: "04AABBCC112233".into(),
         })?;
-        let tap_len = prompt_pcm(SystemPrompt::ChimeCardTap).len();
-        let pause_70ms = (SAMPLE_RATE_HZ as usize * 70) / 1000;
-        let expected_tap_len = tap_len + pause_70ms + label_decoded_len;
+        let sig_len = card_signature_pcm(ContactColor::Neige, None).len();
+        let pause_60ms = (SAMPLE_RATE_HZ as usize * 60) / 1000;
+        let expected_tap_len = sig_len + pause_60ms + label_decoded_len;
         assert_eq!(
             ctrl.audio().calls.last(),
             Some(&AudioCall::PlayVoice(expected_tap_len))
@@ -2170,6 +2169,81 @@ mod tests {
         assert_eq!(
             ctrl.audio().calls.last(),
             Some(&AudioCall::PlayVoice(msg_decoded_len))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nfc_card_tap_plays_unique_color_and_duotone_signatures() -> coucou_core::Result<()> {
+        let (_dir, mut ctrl, mamie_id) = setup_provisioned_box()?;
+        let papi = DeviceIdentity::generate();
+        ctrl.store_mut().upsert_peer(
+            &papi.signed_card("Papi", DeviceKind::Phone),
+            PeerRole::Contact,
+            ContactColor::Lagon,
+            100,
+        )?;
+        ctrl.store_mut().update_peer_profile(
+            &papi.node_id(),
+            "Papi",
+            ContactColor::Lagon,
+            Some(ContactColor::Tournesol),
+        )?;
+        ctrl.store_mut()
+            .assign_nfc_card("04PAPI778899", &papi.node_id(), 100)?;
+
+        // Single-color card (Mamie: Neige, no spoken label -> plays pure color signature)
+        let mamie_sig_len = card_signature_pcm(ContactColor::Neige, None).len();
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04AABBCC112233".into(),
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::PlayVoice(mamie_sig_len))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::SpokenNamePulse {
+                color: ContactColor::Neige,
+                secondary: None,
+                ..
+            })
+        ));
+
+        // Duotone card (Papi: Lagon + Tournesol -> longer layered signature + duotone LED pulse)
+        let papi_sig_len =
+            card_signature_pcm(ContactColor::Lagon, Some(ContactColor::Tournesol)).len();
+        assert!(
+            papi_sig_len > mamie_sig_len,
+            "duotone signature ({papi_sig_len}) should extend beyond single-color signature ({mamie_sig_len})"
+        );
+        ctrl.handle(BoxEvent::NfcCardPresent {
+            uid: "04PAPI778899".into(),
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::PlayVoice(papi_sig_len))
+        );
+        assert!(matches!(
+            ctrl.leds().history.last().map(|(p, _)| *p),
+            Some(LedPattern::SpokenNamePulse {
+                color: ContactColor::Lagon,
+                secondary: Some(ContactColor::Tournesol),
+                ..
+            })
+        ));
+
+        // Incoming voice from Mamie still plays the standard ChimeIncoming (NOT the card signature)
+        ctrl.handle(BoxEvent::NfcCardRemoved)?;
+        ctrl.clock_mut().advance_ms(NFC_GRACE_MS + 100);
+        ctrl.handle(BoxEvent::Tick)?;
+        ctrl.handle(BoxEvent::IncomingVoiceArrived {
+            sender_id: mamie_id,
+            color: ContactColor::Neige,
+        })?;
+        assert_eq!(
+            ctrl.audio().calls.last(),
+            Some(&AudioCall::Prompt(SystemPrompt::ChimeIncoming))
         );
         Ok(())
     }

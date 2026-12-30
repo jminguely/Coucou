@@ -156,6 +156,10 @@ pub trait AudioHal {
     fn play_prompt(&mut self, prompt: SystemPrompt, volume_pct: u8);
     fn play_spoken_name(&mut self, peer_node_id: &[u8; 32], volume_pct: u8);
     fn play_voice_pcm(&mut self, pcm: &[i16], volume_pct: u8);
+    /// Plays pre-mastered jingle / mixed chime+voice PCM without re-applying aggressive vocal EQ.
+    fn play_jingle_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
+        self.play_voice_pcm(pcm, volume_pct);
+    }
     fn stop_playback(&mut self);
 }
 

@@ -225,13 +225,18 @@ def synth_ds_tone(
     return body * env * velocity
 
 
-def apply_delay(x: np.ndarray, taps: Sequence[tuple[float, float]] = ((0.135, 0.28), (0.270, 0.14))) -> np.ndarray:
+def apply_delay(
+    x: np.ndarray,
+    taps: Sequence[tuple[float, float]] = ((0.125, 0.34), (0.250, 0.19), (0.375, 0.09)),
+) -> np.ndarray:
     y = x.copy()
-    for delay_s, gain in taps:
+    cutoffs = (3800.0, 2900.0, 2200.0)
+    for idx, (delay_s, gain) in enumerate(taps):
         d = int(round(delay_s * SAMPLE_RATE_HZ))
         if 0 < d < y.shape[0]:
-            # Damped echo to keep the small speaker airy and uncluttered
-            echo = low_pass(x, 3800.0, 0.707)
+            # Progressively warmer/darker echoes so repeats shimmer cleanly on a small 5 W speaker
+            cutoff = cutoffs[min(idx, len(cutoffs) - 1)]
+            echo = low_pass(x, cutoff, 0.707)
             y[d:] += echo[:-d] * gain
     return y
 
@@ -271,8 +276,8 @@ def _allpass_filter(x: np.ndarray, delay_samples: int, gain: float = 0.5) -> np.
     return out
 
 
-def apply_schroeder_reverb(x: np.ndarray, wet: float = 0.25, feedback: float = 0.72, damp: float = 0.36) -> np.ndarray:
-    # Tuned prime-like comb lengths at 24 kHz for warm, airy small-room/plate shimmer
+def apply_schroeder_reverb(x: np.ndarray, wet: float = 0.35, feedback: float = 0.79, damp: float = 0.32) -> np.ndarray:
+    # Tuned prime-like comb lengths at 24 kHz for warm, airy music-box plate shimmer
     combs = (
         _comb_filter(x, 601, feedback, damp),
         _comb_filter(x, 733, feedback * 0.99, damp + 0.02),
@@ -280,20 +285,20 @@ def apply_schroeder_reverb(x: np.ndarray, wet: float = 0.25, feedback: float = 0
         _comb_filter(x, 997, feedback * 0.96, damp + 0.06),
     )
     summed = (combs[0] + combs[1] + combs[2] + combs[3]) * 0.25
-    diffused = _allpass_filter(_allpass_filter(summed, 149, 0.50), 97, 0.45)
-    diffused = low_pass(high_pass(diffused, 260.0), 6200.0)
-    return x * (1.0 - wet * 0.45) + diffused * wet
+    diffused = _allpass_filter(_allpass_filter(summed, 149, 0.52), 97, 0.46)
+    diffused = low_pass(high_pass(diffused, 240.0), 6400.0)
+    return x * (1.0 - wet * 0.40) + diffused * wet
 
 
 def render_melody(
     events: Sequence[tuple[float, str | float, float, float, str]],
     total_s: float,
-    delay_taps: Sequence[tuple[float, float]] = ((0.135, 0.28), (0.270, 0.14)),
-    reverb_wet: float = 0.25,
-    reverb_feedback: float = 0.72,
+    delay_taps: Sequence[tuple[float, float]] = ((0.125, 0.34), (0.250, 0.19), (0.375, 0.09)),
+    reverb_wet: float = 0.35,
+    reverb_feedback: float = 0.79,
     attack_ms: float = 6.0,
-    target_rms: float = 0.19,
-    fade_out_ms: float = 35.0,
+    target_rms: float = 0.20,
+    fade_out_ms: float = 42.0,
 ) -> np.ndarray:
     total_n = max(1, int(round(total_s * SAMPLE_RATE_HZ)))
     buf = np.zeros(total_n, dtype=np.float64)
@@ -317,67 +322,69 @@ def render_melody(
 # ---------------------------------------------------------------------------
 
 def build_pure_jingles() -> dict[str, np.ndarray]:
+    sig_delay = ((0.115, 0.32), (0.230, 0.16))
+    accent_delay = ((0.100, 0.28), (0.200, 0.13))
     return {
-        # Warm airy DS sunrise arpeggio (Cmaj9 shimmer)
+        # Warm airy DS sunrise arpeggio (Cmaj9 shimmer, crisp < 1.5 s)
         "chime_startup": render_melody(
             [
-                (0.00, "C5", 0.90, 0.85, "rhodes"),
-                (0.11, "G5", 0.85, 0.80, "celesta"),
-                (0.22, "B5", 0.82, 0.78, "celesta"),
-                (0.34, "D6", 0.95, 0.88, "bell"),
-                (0.34, "C5", 1.00, 0.35, "rhodes"),
+                (0.00, "C5", 0.76, 0.85, "rhodes"),
+                (0.10, "G5", 0.74, 0.82, "celesta"),
+                (0.20, "B5", 0.72, 0.80, "celesta"),
+                (0.31, "D6", 0.84, 0.90, "bell"),
+                (0.31, "C5", 0.86, 0.36, "rhodes"),
             ],
-            total_s=1.80,
-            delay_taps=((0.140, 0.30), (0.280, 0.15)),
-            reverb_wet=0.28,
-            reverb_feedback=0.76,
-            attack_ms=10.0,
+            total_s=1.48,
+            delay_taps=((0.130, 0.36), (0.260, 0.20), (0.390, 0.10)),
+            reverb_wet=0.38,
+            reverb_feedback=0.81,
+            attack_ms=9.0,
             target_rms=0.20,
-            fade_out_ms=60.0,
+            fade_out_ms=65.0,
         ),
-        # Playful crystalline PictoChat-inspired incoming chime
+        # Playful crystalline PictoChat-inspired incoming chime (< 1.5 s with 3 damped echoes)
         "chime_incoming": render_melody(
             [
-                (0.00, "E5", 0.55, 0.88, "bell"),
-                (0.095, "G5", 0.55, 0.90, "bell"),
-                (0.195, "C6", 0.72, 1.00, "celesta"),
-                (0.195, "E5", 0.60, 0.30, "rhodes"),
+                (0.00, "E5", 0.50, 0.88, "bell"),
+                (0.09, "G5", 0.52, 0.90, "bell"),
+                (0.185, "C6", 0.68, 1.00, "celesta"),
+                (0.185, "E5", 0.58, 0.32, "rhodes"),
             ],
-            total_s=1.12,
-            delay_taps=((0.130, 0.28), (0.260, 0.13)),
-            reverb_wet=0.26,
-            reverb_feedback=0.72,
+            total_s=1.35,
+            delay_taps=((0.125, 0.36), (0.250, 0.20), (0.375, 0.10)),
+            reverb_wet=0.37,
+            reverb_feedback=0.80,
             attack_ms=5.0,
             target_rms=0.22,
-            fade_out_ms=45.0,
+            fade_out_ms=55.0,
         ),
-        # Light tactile glassy 2-note tap right before spoken name
+        # Light tactile glassy 2-note tap (fallback / generic)
         "chime_card_tap": render_melody(
             [
-                (0.00, "G5", 0.19, 0.82, "bell"),
-                (0.065, "D6", 0.24, 0.90, "celesta"),
+                (0.00, "G5", 0.20, 0.82, "bell"),
+                (0.065, "D6", 0.28, 0.90, "celesta"),
             ],
-            total_s=0.35,
-            delay_taps=((0.095, 0.18),),
-            reverb_wet=0.18,
-            reverb_feedback=0.58,
+            total_s=0.52,
+            delay_taps=((0.105, 0.26), (0.210, 0.12)),
+            reverb_wet=0.30,
+            reverb_feedback=0.72,
             attack_ms=4.0,
-            target_rms=0.16,
-            fade_out_ms=25.0,
+            target_rms=0.18,
+            fade_out_ms=35.0,
         ),
         # Warm 2-note bell/marimba fallback when contact has no custom spoken name
         "chime_spoken_fallback": render_melody(
             [
                 (0.00, "D5", 0.36, 0.88, "rhodes"),
-                (0.11, "A5", 0.44, 0.92, "celesta"),
+                (0.11, "A5", 0.46, 0.92, "celesta"),
             ],
-            total_s=0.65,
-            delay_taps=((0.125, 0.22),),
-            reverb_wet=0.22,
-            reverb_feedback=0.68,
+            total_s=0.92,
+            delay_taps=((0.120, 0.32), (0.240, 0.16)),
+            reverb_wet=0.35,
+            reverb_feedback=0.78,
             attack_ms=6.0,
-            target_rms=0.19,
-            fade_out_ms=35.0,
+            target_rms=0.20,
+            fade_out_ms=45.0,
         ),
         # Ultra-crisp tight DS start-talk pip (~105 ms total so it finishes cleanly before amp mute!)
         "chime_start_talk": render_melody(
@@ -393,21 +400,167 @@ def build_pure_jingles() -> dict[str, np.ndarray]:
             target_rms=0.19,
             fade_out_ms=20.0,
         ),
-        # Joyful ascending DS flight arpeggio (sent confirmation)
+        # Joyful ascending DS flight arpeggio (sent confirmation, < 1.5 s)
         "chime_sent": render_melody(
             [
-                (0.00, "C5", 0.48, 0.82, "rhodes"),
-                (0.075, "E5", 0.48, 0.85, "celesta"),
-                (0.150, "G5", 0.52, 0.90, "celesta"),
-                (0.235, "C6", 0.72, 1.00, "bell"),
+                (0.00, "C5", 0.44, 0.82, "rhodes"),
+                (0.072, "E5", 0.46, 0.85, "celesta"),
+                (0.145, "G5", 0.50, 0.90, "celesta"),
+                (0.225, "C6", 0.68, 1.00, "bell"),
             ],
-            total_s=1.35,
-            delay_taps=((0.135, 0.28), (0.270, 0.14)),
-            reverb_wet=0.27,
-            reverb_feedback=0.74,
+            total_s=1.44,
+            delay_taps=((0.130, 0.35), (0.260, 0.19), (0.390, 0.09)),
+            reverb_wet=0.37,
+            reverb_feedback=0.80,
             attack_ms=5.0,
             target_rms=0.21,
-            fade_out_ms=50.0,
+            fade_out_ms=55.0,
+        ),
+        # ---- 8 Distinct Color Card Signatures (played when tapping a contact's NFC card) ----
+        # 1. Coquelicot (Red) — joyful warm fanfare
+        "card_sig_coquelicot": render_melody(
+            [
+                (0.00, "C5", 0.26, 0.86, "rhodes"),
+                (0.085, "E5", 0.26, 0.88, "bell"),
+                (0.170, "G5", 0.30, 0.92, "celesta"),
+                (0.260, "C6", 0.38, 0.98, "bell"),
+            ],
+            total_s=0.86,
+            delay_taps=sig_delay,
+            reverb_wet=0.34,
+            reverb_feedback=0.77,
+            target_rms=0.19,
+        ),
+        # 2. Mandarine (Orange) — sunny warm bounce
+        "card_sig_mandarine": render_melody(
+            [
+                (0.00, "D5", 0.26, 0.88, "rhodes"),
+                (0.095, "G5", 0.26, 0.90, "rhodes"),
+                (0.180, "A5", 0.28, 0.86, "celesta"),
+                (0.275, "D6", 0.38, 0.96, "celesta"),
+            ],
+            total_s=0.86,
+            delay_taps=sig_delay,
+            reverb_wet=0.34,
+            reverb_feedback=0.77,
+            target_rms=0.19,
+        ),
+        # 3. Tournesol (Yellow) — bright rising sunbeam
+        "card_sig_tournesol": render_melody(
+            [
+                (0.00, "E5", 0.24, 0.84, "celesta"),
+                (0.080, "G5", 0.24, 0.88, "celesta"),
+                (0.160, "B5", 0.28, 0.92, "bell"),
+                (0.250, "E6", 0.38, 0.98, "bell"),
+            ],
+            total_s=0.86,
+            delay_taps=sig_delay,
+            reverb_wet=0.35,
+            reverb_feedback=0.78,
+            target_rms=0.19,
+        ),
+        # 4. Prairie (Green) — gentle woodland rhodes sway
+        "card_sig_prairie": render_melody(
+            [
+                (0.00, "G4", 0.30, 0.88, "rhodes"),
+                (0.095, "B4", 0.28, 0.86, "rhodes"),
+                (0.190, "D5", 0.30, 0.90, "rhodes"),
+                (0.285, "G5", 0.38, 0.95, "celesta"),
+            ],
+            total_s=0.86,
+            delay_taps=sig_delay,
+            reverb_wet=0.34,
+            reverb_feedback=0.76,
+            target_rms=0.19,
+        ),
+        # 5. Lagon (Turquoise) — sparkling water droplets
+        "card_sig_lagon": render_melody(
+            [
+                (0.00, "G5", 0.24, 0.86, "bell"),
+                (0.085, "D6", 0.26, 0.94, "bell"),
+                (0.185, "B5", 0.26, 0.86, "celesta"),
+                (0.275, "G5", 0.36, 0.82, "rhodes"),
+            ],
+            total_s=0.88,
+            delay_taps=sig_delay,
+            reverb_wet=0.36,
+            reverb_feedback=0.79,
+            target_rms=0.19,
+        ),
+        # 6. Ciel (Blue) — airy cloud harp arpeggio
+        "card_sig_ciel": render_melody(
+            [
+                (0.00, "F5", 0.28, 0.84, "celesta"),
+                (0.085, "A5", 0.28, 0.88, "celesta"),
+                (0.170, "C6", 0.32, 0.92, "celesta"),
+                (0.265, "E6", 0.38, 0.96, "bell"),
+            ],
+            total_s=0.88,
+            delay_taps=sig_delay,
+            reverb_wet=0.37,
+            reverb_feedback=0.80,
+            target_rms=0.19,
+        ),
+        # 7. Framboise (Pink) — playful music-box wink
+        "card_sig_framboise": render_melody(
+            [
+                (0.00, "A5", 0.22, 0.88, "bell"),
+                (0.080, "C6", 0.22, 0.92, "celesta"),
+                (0.175, "B5", 0.22, 0.86, "bell"),
+                (0.255, "E6", 0.38, 0.98, "celesta"),
+            ],
+            total_s=0.88,
+            delay_taps=sig_delay,
+            reverb_wet=0.35,
+            reverb_feedback=0.78,
+            target_rms=0.19,
+        ),
+        # 8. Neige (Warm White) — gentle crystal lullaby
+        "card_sig_neige": render_melody(
+            [
+                (0.00, "E5", 0.30, 0.84, "rhodes"),
+                (0.105, "B5", 0.30, 0.88, "bell"),
+                (0.205, "G5", 0.28, 0.84, "celesta"),
+                (0.300, "C6", 0.38, 0.94, "bell"),
+            ],
+            total_s=0.88,
+            delay_taps=sig_delay,
+            reverb_wet=0.36,
+            reverb_feedback=0.79,
+            target_rms=0.19,
+        ),
+        # ---- 8 Short Duotone Secondary-Color Harmonic Accents (~0.42 s) ----
+        "card_accent_coquelicot": render_melody(
+            [(0.00, "G5", 0.16, 0.82, "bell"), (0.075, "C6", 0.22, 0.92, "bell")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.32, reverb_feedback=0.72, target_rms=0.18,
+        ),
+        "card_accent_mandarine": render_melody(
+            [(0.00, "A5", 0.16, 0.84, "rhodes"), (0.075, "D6", 0.22, 0.92, "celesta")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.32, reverb_feedback=0.72, target_rms=0.18,
+        ),
+        "card_accent_tournesol": render_melody(
+            [(0.00, "B5", 0.16, 0.84, "celesta"), (0.075, "E6", 0.22, 0.94, "bell")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.33, reverb_feedback=0.73, target_rms=0.18,
+        ),
+        "card_accent_prairie": render_melody(
+            [(0.00, "D5", 0.18, 0.86, "rhodes"), (0.080, "G5", 0.22, 0.90, "celesta")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.32, reverb_feedback=0.72, target_rms=0.18,
+        ),
+        "card_accent_lagon": render_melody(
+            [(0.00, "D6", 0.16, 0.88, "bell"), (0.080, "B5", 0.22, 0.84, "celesta")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.34, reverb_feedback=0.74, target_rms=0.18,
+        ),
+        "card_accent_ciel": render_melody(
+            [(0.00, "C6", 0.18, 0.86, "celesta"), (0.080, "E6", 0.22, 0.92, "bell")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.34, reverb_feedback=0.75, target_rms=0.18,
+        ),
+        "card_accent_framboise": render_melody(
+            [(0.00, "B5", 0.15, 0.86, "bell"), (0.070, "E6", 0.23, 0.94, "celesta")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.33, reverb_feedback=0.74, target_rms=0.18,
+        ),
+        "card_accent_neige": render_melody(
+            [(0.00, "B5", 0.18, 0.84, "bell"), (0.085, "C6", 0.22, 0.90, "celesta")],
+            total_s=0.42, delay_taps=accent_delay, reverb_wet=0.34, reverb_feedback=0.75, target_rms=0.18,
         ),
     }
 
@@ -559,13 +712,13 @@ def build_voice_prompt(text: str, earcon_events: Sequence[tuple[float, str, floa
 
     earcon = render_melody(
         earcon_events,
-        total_s=earcon_len_s,
-        delay_taps=((0.105, 0.16),),
-        reverb_wet=0.20,
-        reverb_feedback=0.60,
+        total_s=earcon_len_s + 0.12,
+        delay_taps=((0.110, 0.28), (0.220, 0.14)),
+        reverb_wet=0.31,
+        reverb_feedback=0.72,
         attack_ms=5.0,
-        target_rms=0.14,
-        fade_out_ms=28.0,
+        target_rms=0.18,
+        fade_out_ms=34.0,
     )
     pause = np.zeros(int(SAMPLE_RATE_HZ * 0.110), dtype=np.float64)
     combined = np.concatenate([earcon, pause, voice])
@@ -708,6 +861,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Coucou Box DS jingles and FR voice prompts.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--all", action="store_true", help="Generate all WAVs (DS jingles + Edge TTS) and encode CCAD.")
+    group.add_argument("--jingles-only", action="store_true", help="Regenerate pure melodic jingles & card signatures only, keeping existing voice WAVs, then encode all CCAD.")
     group.add_argument("--encode-only", action="store_true", help="Re-encode existing WAVs in src/ to CCAD.")
     args = parser.parse_args()
 
@@ -717,12 +871,17 @@ def main() -> None:
         return
 
     SRC_DIR.mkdir(parents=True, exist_ok=True)
-    print("1/3 Synthesizing Nintendo DS melodic jingles (24 kHz + delay + reverb)...")
+    print("1/3 Synthesizing Nintendo DS melodic jingles & 8+8 color card signatures (24 kHz + delay + reverb)...")
     jingles = build_pure_jingles()
     for name, audio in jingles.items():
         wav_path = SRC_DIR / f"{name}.wav"
         write_wav_mono_24k(wav_path, float_to_i16(audio))
         print(f"  [jingle] {wav_path.name} ({audio.size * 1000 // SAMPLE_RATE_HZ} ms)")
+
+    if args.jingles_only:
+        print("2/3 Keeping existing French voice prompt WAVs and encoding all CCAD assets...")
+        encode_all_wavs()
+        return
 
     print(f"2/3 Synthesizing French voice prompts ({EDGE_VOICE}, rate={EDGE_RATE})...")
     for name, text, earcon_events, earcon_len in VOICE_PROMPTS:

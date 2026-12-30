@@ -654,6 +654,10 @@ impl AudioHal for LinuxAlsaAudio {
         self.play_raw_pcm(&eq_pcm, volume_pct);
     }
 
+    fn play_jingle_pcm(&mut self, pcm: &[i16], volume_pct: u8) {
+        self.play_raw_pcm(pcm, volume_pct);
+    }
+
     fn stop_playback(&mut self) {
         let _ = self.playback_tx.send(PlaybackCmd::FadeStop);
     }
