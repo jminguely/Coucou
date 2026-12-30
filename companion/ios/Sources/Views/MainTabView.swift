@@ -40,22 +40,22 @@ struct CoucouHomeView: View {
         let total = store.totalUnreadCount
         if total == 0 {
             return store.conversations.count == 1
-                ? "Votre boîte familiale est à jour"
-                : "\(store.conversations.count) boîtes familiales à jour"
+                ? "Boîte familiale à jour"
+                : "\(store.conversations.count) boîtes à jour"
         } else if total == 1 {
-            return "1 nouveau message vocal à écouter"
+            return "1 nouveau message"
         } else {
-            return "\(total) nouveaux messages vocaux à écouter"
+            return "\(total) nouveaux messages"
         }
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 24) {
                 if store.conversations.isEmpty {
                     emptyHomeHero
                 } else {
-                    homeBrandHeader
+                    homeHeader
 
                     LazyVStack(spacing: 14) {
                         ForEach(Array(store.conversations.enumerated()), id: \.element.id) { index, contact in
@@ -65,7 +65,7 @@ struct CoucouHomeView: View {
                             } label: {
                                 CoucouConversationCard(contact: contact, isAdminBox: isAdminBox)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(CoucouCardPressStyle())
                             .accessibilityIdentifier("helvet.home.card.\(index)")
                             .contextMenu {
                                 Button(role: .destructive) {
@@ -76,60 +76,22 @@ struct CoucouHomeView: View {
                             }
                         }
                     }
-
-                    Text("Coucou \(store.appVersionLabel) • 100 % privé, sans serveur")
-                        .font(.caption)
-                        .foregroundStyle(CoucouTheme.inkTertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 12)
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
         }
         .background(CoucouTheme.canvas.ignoresSafeArea())
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            homeFooter
+        }
         .refreshable {
             await store.syncAll()
         }
         .task {
             await store.syncAll()
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                HStack(spacing: 9) {
-                    CoucouBrandMarkView(size: 24)
-                    Text("Coucou")
-                        .font(.title3.bold())
-                        .fontDesign(.rounded)
-                        .foregroundStyle(CoucouTheme.inkPrimary)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-            }
-
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        showSetupSheet = true
-                    } label: {
-                        Label("Installer une nouvelle boîte", systemImage: "radio.fill")
-                    }
-                    Button {
-                        showJoinInviteSheet = true
-                    } label: {
-                        Label("Rejoindre avec une invitation (QR ou lien)", systemImage: "qrcode.viewfinder")
-                    }
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(CoucouTheme.talkRedGlyph)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Ajouter une boîte ou une invitation")
-                .accessibilityIdentifier("helvet.home.addMenu")
-            }
         }
         .confirmationDialog(
             "Retirer « \(contactPendingDelete?.name ?? "") » de cet iPhone ?",
@@ -162,34 +124,92 @@ struct CoucouHomeView: View {
         }
     }
 
-    // MARK: - Generous Branded Header
+    // MARK: - Single-Row Helvet Home Header (Zero Duplicate Icon)
 
-    private var homeBrandHeader: some View {
-        HStack(spacing: 16) {
-            CoucouHeroEmblem(size: 56)
+    private var homeHeader: some View {
+        HStack(alignment: .center, spacing: 14) {
+            CoucouHeroEmblem(size: 46)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(store.userFirstName.isEmpty ? "Vos messages" : "Bonjour \(store.userFirstName)")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(store.userFirstName.isEmpty ? "Coucou" : "Bonjour \(store.userFirstName)")
                     .font(.title2.bold())
                     .fontDesign(.rounded)
                     .foregroundStyle(CoucouTheme.inkPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Text(unreadSummaryText)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(store.totalUnreadCount > 0 ? .medium : .regular))
                     .foregroundStyle(
                         store.totalUnreadCount > 0 ? CoucouTheme.listenGreenGlyph : CoucouTheme.inkSecondary
                     )
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 8)
+
+            addBoxMenuButton
         }
-        .padding(.vertical, 6)
+        .padding(.top, 2)
+    }
+
+    private var addBoxMenuButton: some View {
+        Menu {
+            Button {
+                showSetupSheet = true
+            } label: {
+                Label("Installer une nouvelle boîte", systemImage: "radio.fill")
+            }
+            Button {
+                showJoinInviteSheet = true
+            } label: {
+                Label("Rejoindre avec une invitation (QR ou lien)", systemImage: "qrcode.viewfinder")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(CoucouTheme.listenGreenFill, in: Circle())
+                .shadow(color: CoucouTheme.listenGreenFill.opacity(0.24), radius: 8, y: 3)
+        }
+        .accessibilityLabel("Ajouter une boîte ou une invitation")
+        .accessibilityIdentifier("helvet.home.addMenu")
+    }
+
+    private var homeFooter: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "lock.fill")
+                .font(.caption2)
+            Text("Coucou \(store.appVersionLabel) • 100 % privé, sans serveur")
+                .font(.caption)
+                .monospacedDigit()
+        }
+        .foregroundStyle(CoucouTheme.inkTertiary)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .background(CoucouTheme.canvas.opacity(0.92))
     }
 
     // MARK: - Generous Empty State
 
     private var emptyHomeHero: some View {
-        VStack(spacing: 22) {
-            CoucouHeroEmblem(size: 88)
-                .padding(.top, 28)
+        VStack(spacing: 24) {
+            HStack {
+                Text("Coucou")
+                    .font(.title2.bold())
+                    .fontDesign(.rounded)
+                    .foregroundStyle(CoucouTheme.inkPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                addBoxMenuButton
+            }
+            .padding(.top, 2)
+
+            CoucouHeroEmblem(size: 84)
+                .padding(.top, 24)
 
             VStack(spacing: 8) {
                 Text("Aucune boîte connectée")
@@ -211,8 +231,8 @@ struct CoucouHomeView: View {
                         .font(.headline)
                         .fontDesign(.rounded)
                         .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 54)
-                        .background(CoucouTheme.talkRedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .background(CoucouTheme.listenGreenFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -223,23 +243,22 @@ struct CoucouHomeView: View {
                         .font(.headline)
                         .fontDesign(.rounded)
                         .foregroundStyle(CoucouTheme.inkPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 54)
-                        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(CoucouTheme.hairline, lineWidth: 1)
-                        )
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .background(CoucouTheme.surface, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
             .padding(.top, 4)
-
-            Text("Coucou \(store.appVersionLabel) • 100 % privé, sans serveur")
-                .font(.caption)
-                .foregroundStyle(CoucouTheme.inkTertiary)
-                .padding(.top, 12)
         }
-        .padding(.horizontal, 8)
+    }
+}
+
+private struct CoucouCardPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -247,30 +266,59 @@ private struct CoucouConversationCard: View {
     let contact: FamilyContactItem
     let isAdminBox: Bool
 
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "fr_FR")
+        df.dateStyle = .none
+        df.timeStyle = .short
+        return df
+    }()
+
+    private static let shortDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "fr_FR")
+        df.setLocalizedDateFormatFromTemplate("d MMM")
+        return df
+    }()
+
+    private func formattedTimestamp(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return Self.timeFormatter.string(from: date)
+        } else if cal.isDateInYesterday(date) {
+            return "Hier"
+        } else {
+            return Self.shortDateFormatter.string(from: date)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 14) {
             CoucouHaloAvatar(
                 name: contact.name,
                 color: contact.color,
                 secondaryColor: contact.secondaryColor,
-                size: 56,
+                size: 58,
                 hasUnread: contact.unreadCount > 0
             )
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(contact.name)
                         .font(.headline)
                         .fontDesign(.rounded)
                         .foregroundStyle(CoucouTheme.inkPrimary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.88)
 
                     Spacer(minLength: 4)
 
                     if let last = contact.messages.last {
-                        Text(last.createdAt, style: .time)
+                        Text(formattedTimestamp(last.createdAt))
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(CoucouTheme.inkTertiary)
+                            .foregroundStyle(
+                                contact.unreadCount > 0 ? CoucouTheme.listenGreenGlyph : CoucouTheme.inkTertiary
+                            )
                     }
                 }
 
@@ -282,17 +330,23 @@ private struct CoucouConversationCard: View {
                     } else if let last = contact.messages.last {
                         let d = max(1, last.durationSeconds)
                         let durText = "\(d / 60):\(String(format: "%02d", d % 60))"
-                        Label(
-                            last.isIncoming
-                                ? "Vocal reçu • \(durText)"
-                                : "Vocal envoyé • \(durText)",
-                            systemImage: last.isIncoming ? "waveform" : "arrow.up.circle.fill"
-                        )
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(
-                            contact.unreadCount > 0 ? CoucouTheme.inkPrimary : CoucouTheme.inkSecondary
-                        )
-                        .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Image(systemName: last.isIncoming ? "waveform" : "arrow.up.circle.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(
+                                    contact.unreadCount > 0 ? CoucouTheme.listenGreenGlyph : CoucouTheme.inkTertiary
+                                )
+                            Text(
+                                contact.unreadCount > 0
+                                    ? "Nouveau vocal • \(durText)"
+                                    : (last.isIncoming ? "Vocal reçu • \(durText)" : "Vocal envoyé • \(durText)")
+                            )
+                            .font(.subheadline.weight(contact.unreadCount > 0 ? .medium : .regular).monospacedDigit())
+                            .foregroundStyle(
+                                contact.unreadCount > 0 ? CoucouTheme.inkPrimary : CoucouTheme.inkSecondary
+                            )
+                            .lineLimit(1)
+                        }
                     } else {
                         Text("Prêt pour un premier coucou")
                             .font(.subheadline)
@@ -318,15 +372,13 @@ private struct CoucouConversationCard: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 15)
-        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.vertical, 16)
+        .background(CoucouTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(
-                    contact.unreadCount > 0
-                        ? CoucouTheme.listenGreenFill.opacity(0.42)
-                        : CoucouTheme.hairline,
-                    lineWidth: contact.unreadCount > 0 ? 1.5 : 1
+                    contact.unreadCount > 0 ? CoucouTheme.listenGreenFill.opacity(0.45) : Color.clear,
+                    lineWidth: 1.5
                 )
         )
         .accessibilityElement(children: .combine)

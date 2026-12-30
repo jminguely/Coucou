@@ -153,6 +153,7 @@ struct ConversationView: View {
         .background(CoucouTheme.canvas)
         .navigationTitle(contact?.name ?? "Conversation")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             if isManagedBox {
                 ToolbarItem(placement: .topBarTrailing) {
