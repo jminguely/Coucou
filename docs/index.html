@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coucou — Assistance &amp; Application compagnon</title>
+  <meta name="description" content="Coucou — Messagerie vocale familiale 100 % locale, chiffrée de bout en bout et sans serveur.">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #FFFFFF;
+      --surface: #F5F4F1;
+      --surface-subtle: #ECEAE5;
+      --hairline: #EEECE8;
+      --ink-primary: #161614;
+      --ink-secondary: #62615D;
+      --ink-tertiary: #75746F;
+      --accent-green: #1A7F46;
+      --accent-red: #D93829;
+      --emblem-top: #2F3238;
+      --emblem-bottom: #111216;
+      --emblem-ink: #F8F7F4;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #0B0B0C;
+        --surface: #19191B;
+        --surface-subtle: #232326;
+        --hairline: #242428;
+        --ink-primary: #F5F4F1;
+        --ink-secondary: #9E9D98;
+        --ink-tertiary: #85847F;
+        --accent-green: #3DD67C;
+        --accent-red: #F2573D;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--canvas);
+      color: var(--ink-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 36px 24px 72px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      text-decoration: none;
+      color: inherit;
+    }
+
+    .emblem {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: linear-gradient(180deg, var(--emblem-top), var(--emblem-bottom));
+      display: grid;
+      place-items: center;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .lang-switch {
+      display: inline-flex;
+      background: var(--surface);
+      padding: 4px;
+      border-radius: 999px;
+      gap: 4px;
+    }
+
+    .lang-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .lang-btn[aria-pressed="true"] {
+      background: var(--canvas);
+      color: var(--ink-primary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+
+    h1 {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 2.5rem;
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 14px;
+    }
+
+    @media (max-width: 520px) {
+      h1 { font-size: 2rem; }
+    }
+
+    .lead {
+      font-size: 1.0625rem;
+      color: var(--ink-secondary);
+      margin: 0 0 32px;
+      max-width: 60ch;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 40px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--surface);
+      font-size: 0.9rem;
+      font-weight: 500;
+      color: var(--ink-primary);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      background: var(--accent-green);
+      flex-shrink: 0;
+    }
+
+    h2 {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 1.375rem;
+      letter-spacing: -0.02em;
+      margin: 36px 0 12px;
+    }
+
+    .tile {
+      background: var(--surface);
+      border-radius: 20px;
+      padding: 22px 24px;
+      margin: 16px 0;
+    }
+
+    .tile h3 {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 1.02rem;
+      margin: 0 0 6px;
+    }
+
+    .tile p {
+      margin: 0;
+      color: var(--ink-secondary);
+      font-size: 0.96rem;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 28px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 22px;
+      border-radius: 999px;
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-weight: 600;
+      font-size: 0.95rem;
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: var(--accent-green);
+      color: #FFFFFF;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .btn-primary {
+        background: #1E8A4D;
+        color: #FFFFFF;
+      }
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink-primary);
+    }
+
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 0.875rem;
+      color: var(--ink-tertiary);
+    }
+
+    footer a {
+      color: var(--ink-secondary);
+      text-decoration: none;
+    }
+
+    footer a:hover { text-decoration: underline; }
+
+    [data-lang].hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="./">
+        <span class="emblem" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 100 100" fill="none">
+            <path d="M12 40 L45 14 Q50 10 55 14 L88 40" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M24 32 V63 Q24 74 35 74 H65 Q76 74 76 63 V32" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M50 74 V90" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round"/>
+            <circle cx="50" cy="48" r="7.5" fill="#F2573D"/>
+          </svg>
+        </span>
+        <span class="brand-title">Coucou</span>
+      </a>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button class="lang-btn" type="button" data-set-lang="fr" aria-pressed="true">FR</button>
+        <button class="lang-btn" type="button" data-set-lang="en" aria-pressed="false">EN</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- FRENCH -->
+      <section data-lang="fr">
+        <h1>Assistance Coucou</h1>
+        <p class="lead">
+          Coucou est l’application compagnon privée des boîtes vocales familiales Coucou :
+          des messages vocaux chiffrés de bout en bout entre proches, sans compte et sans serveur.
+        </p>
+
+        <div class="pill-row">
+          <span class="pill"><span class="dot"></span>100 % local, sans serveur</span>
+          <span class="pill"><span class="dot"></span>Chiffrement de bout en bout</span>
+          <span class="pill"><span class="dot"></span>Accès familial sur invitation</span>
+        </div>
+
+        <h2>Démarrer rapidement</h2>
+
+        <div class="tile">
+          <h3>Installer une boîte Coucou (Administrateur)</h3>
+          <p>
+            Maintenez les boutons <strong>Rouge + Vert</strong> de la boîte pendant 5 secondes jusqu’au clignotement bleu,
+            puis sélectionnez <em>Installer une nouvelle boîte</em> dans l’application iOS et confirmez les 2 couleurs affichées sur l’anneau lumineux.
+          </p>
+        </div>
+
+        <div class="tile">
+          <h3>Rejoindre une boîte existante (Proches)</h3>
+          <p>
+            Demandez à un parent administrateur un QR code ou un lien d’invitation à usage unique, puis choisissez
+            <em>Rejoindre avec une invitation</em> dans l’application.
+          </p>
+        </div>
+
+        <div class="tile">
+          <h3>Besoin d’aide ?</h3>
+          <p>
+            En cas de problème de connexion Wi-Fi (2,4 GHz requis pour la boîte), de carte NFC ou de mise à jour logicielle,
+            contactez l’administrateur de votre boîte familiale ou ouvrez un ticket sur le dépôt du projet.
+          </p>
+        </div>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="./privacy.html">Politique de confidentialité</a>
+          <a class="btn btn-secondary" href="https://github.com/jminguely/Coucou/issues">Signaler un problème (GitHub)</a>
+        </div>
+      </section>
+
+      <!-- ENGLISH -->
+      <section data-lang="en" class="hidden">
+        <h1>Coucou Support</h1>
+        <p class="lead">
+          Coucou is the private companion app for homemade Coucou family voice boxes:
+          end-to-end encrypted voice messages between family members, with zero accounts and zero servers.
+        </p>
+
+        <div class="pill-row">
+          <span class="pill"><span class="dot"></span>100% local-first, no server</span>
+          <span class="pill"><span class="dot"></span>End-to-end encrypted</span>
+          <span class="pill"><span class="dot"></span>Invite-only family access</span>
+        </div>
+
+        <h2>Quick Start</h2>
+
+        <div class="tile">
+          <h3>Set Up a New Coucou Box (Parent Admin)</h3>
+          <p>
+            Hold the box’s <strong>Red + Green</strong> buttons for 5 seconds until the LED ring breathes blue,
+            then choose <em>Installer une nouvelle boîte</em> in the iOS app and confirm the 2-color ring match by pressing Green.
+          </p>
+        </div>
+
+        <div class="tile">
+          <h3>Join an Existing Box (Family Members)</h3>
+          <p>
+            Ask a parent administrator for a one-time QR code or invite link, then select
+            <em>Rejoindre avec une invitation</em> in the app.
+          </p>
+        </div>
+
+        <div class="tile">
+          <h3>Need Help?</h3>
+          <p>
+            For Wi-Fi pairing issues (2.4 GHz network required on the box), NFC photo card setup, or firmware updates,
+            contact your family box administrator or open an issue on the project repository.
+          </p>
+        </div>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="./privacy.html">Privacy Policy</a>
+          <a class="btn btn-secondary" href="https://github.com/jminguely/Coucou/issues">Open an Issue (GitHub)</a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Coucou • Helvet</span>
+      <nav style="display:flex; gap:18px;">
+        <a href="./privacy.html">Privacy / Confidentialité</a>
+        <a href="https://github.com/jminguely/Coucou">GitHub</a>
+      </nav>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var buttons = document.querySelectorAll('[data-set-lang]');
+      var sections = document.querySelectorAll('[data-lang]');
+      function setLang(lang) {
+        document.documentElement.lang = lang;
+        sections.forEach(function (el) {
+          el.classList.toggle('hidden', el.getAttribute('data-lang') !== lang);
+        });
+        buttons.forEach(function (btn) {
+          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-set-lang') === lang));
+        });
+      }
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () { setLang(btn.getAttribute('data-set-lang')); });
+      });
+      var initial = (navigator.language || '').toLowerCase().startsWith('en') ? 'en' : 'fr';
+      setLang(initial);
+    })();
+  </script>
+</body>
+</html>

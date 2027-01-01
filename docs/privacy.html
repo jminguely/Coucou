@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coucou — Politique de confidentialité / Privacy Policy</title>
+  <meta name="description" content="Coucou ne collecte aucune donnée personnelle. Architecture 100 % locale, pair-à-pair et chiffrée de bout en bout.">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #FFFFFF;
+      --surface: #F5F4F1;
+      --hairline: #EEECE8;
+      --ink-primary: #161614;
+      --ink-secondary: #62615D;
+      --ink-tertiary: #75746F;
+      --accent-green: #1A7F46;
+      --emblem-top: #2F3238;
+      --emblem-bottom: #111216;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #0B0B0C;
+        --surface: #19191B;
+        --hairline: #242428;
+        --ink-primary: #F5F4F1;
+        --ink-secondary: #9E9D98;
+        --ink-tertiary: #85847F;
+        --accent-green: #3DD67C;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--canvas);
+      color: var(--ink-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+      font-size: 16px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 36px 24px 72px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      text-decoration: none;
+      color: inherit;
+    }
+
+    .emblem {
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      background: linear-gradient(180deg, var(--emblem-top), var(--emblem-bottom));
+      display: grid;
+      place-items: center;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 1.2rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .lang-switch {
+      display: inline-flex;
+      background: var(--surface);
+      padding: 4px;
+      border-radius: 999px;
+      gap: 4px;
+    }
+
+    .lang-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .lang-btn[aria-pressed="true"] {
+      background: var(--canvas);
+      color: var(--ink-primary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+
+    h1 {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 2.375rem;
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 8px;
+    }
+
+    @media (max-width: 520px) {
+      h1 { font-size: 1.9rem; }
+    }
+
+    .updated {
+      font-size: 0.9rem;
+      color: var(--ink-tertiary);
+      margin: 0 0 28px;
+    }
+
+    .summary {
+      background: var(--surface);
+      border-radius: 20px;
+      padding: 20px 24px;
+      margin-bottom: 32px;
+    }
+
+    .summary strong {
+      display: block;
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      color: var(--accent-green);
+      margin-bottom: 6px;
+    }
+
+    .summary p {
+      margin: 0;
+      color: var(--ink-primary);
+    }
+
+    h2 {
+      font-family: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif;
+      font-size: 1.3rem;
+      letter-spacing: -0.015em;
+      margin: 32px 0 10px;
+    }
+
+    p {
+      margin: 0 0 14px;
+      color: var(--ink-secondary);
+    }
+
+    ul {
+      margin: 0 0 18px;
+      padding-left: 20px;
+      color: var(--ink-secondary);
+    }
+
+    li {
+      margin-bottom: 8px;
+    }
+
+    li strong {
+      color: var(--ink-primary);
+    }
+
+    a {
+      color: var(--ink-primary);
+      text-underline-offset: 3px;
+    }
+
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 0.875rem;
+      color: var(--ink-tertiary);
+    }
+
+    footer a {
+      color: var(--ink-secondary);
+      text-decoration: none;
+    }
+
+    footer a:hover { text-decoration: underline; }
+
+    [data-lang].hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="./">
+        <span class="emblem" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 100 100" fill="none">
+            <path d="M12 40 L45 14 Q50 10 55 14 L88 40" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M24 32 V63 Q24 74 35 74 H65 Q76 74 76 63 V32" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M50 74 V90" stroke="#F8F7F4" stroke-width="11" stroke-linecap="round"/>
+            <circle cx="50" cy="48" r="7.5" fill="#F2573D"/>
+          </svg>
+        </span>
+        <span class="brand-title">Coucou</span>
+      </a>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button class="lang-btn" type="button" data-set-lang="fr" aria-pressed="true">FR</button>
+        <button class="lang-btn" type="button" data-set-lang="en" aria-pressed="false">EN</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- FRENCH -->
+      <article data-lang="fr">
+        <h1>Politique de confidentialité</h1>
+        <p class="updated">Dernière mise à jour : 1er janvier 2027</p>
+
+        <div class="summary">
+          <strong>En résumé : aucune donnée collectée</strong>
+          <p>
+            Coucou ne collecte, ne stocke et ne partage aucune donnée personnelle. L’application fonctionne sans compte,
+            sans serveur cloud, sans publicité et sans aucun traceur ou SDK analytique tiers.
+          </p>
+        </div>
+
+        <h2>1. Stockage strictement local</h2>
+        <p>
+          Les messages vocaux, les prénoms enregistrés, les contacts appairés et les clés cryptographiques sont stockés
+          uniquement sur votre iPhone (dans le Trousseau iOS et le stockage local exclu des sauvegardes iCloud) ainsi que
+          sur la boîte physique Coucou de votre famille (chiffrement au repos ChaCha20-Poly1305).
+        </p>
+
+        <h2>2. Communications chiffrées pair-à-pair</h2>
+        <p>
+          Les messages vocaux sont échangés directement entre les appareils familiaux autorisés via le protocole
+          pair-à-pair <code>iroh</code> (QUIC) avec chiffrement de bout en bout (X25519 + ChaCha20-Poly1305 + signatures Ed25519).
+          Lorsque deux appareils se trouvent sur des réseaux distincts, des paquets entièrement chiffrés peuvent transiter par un relais
+          réseau sans état qui ne peut ni lire le contenu audio ni stocker aucun message.
+        </p>
+
+        <h2>3. Autorisations iOS utilisées</h2>
+        <ul>
+          <li><strong>Bluetooth</strong> : utilisé uniquement pour configurer le Wi-Fi et appairer une boîte Coucou physique à proximité (avec confirmation visuelle 2 couleurs et appui physique).</li>
+          <li><strong>Réseau local</strong> : utilisé pour communiquer directement avec les boîtes Coucou présentes sur le même réseau Wi-Fi.</li>
+          <li><strong>Microphone</strong> : utilisé uniquement lorsque vous enregistrez volontairement un message vocal ou le prénom d’une carte NFC.</li>
+          <li><strong>Appareil photo</strong> : utilisé uniquement pour scanner un QR code d’invitation familiale à usage unique.</li>
+          <li><strong>Notifications &amp; actualisation en arrière-plan</strong> : utilisés localement sur votre iPhone pour vous prévenir lorsqu’un nouveau vocal est disponible sur une boîte appairée.</li>
+        </ul>
+
+        <h2>4. Protection des enfants</h2>
+        <p>
+          L’application iOS Coucou s’adresse uniquement aux parents et proches adultes. Les enfants interagissent exclusivement
+          avec le boîtier matériel sans écran. Aucune donnée personnelle d’enfant ou d’adulte n’est collectée par le développeur.
+        </p>
+
+        <h2>5. Suppression des données</h2>
+        <p>
+          Vous gardez un contrôle total sur vos données : retirer une boîte dans l’application ou désinstaller Coucou supprime
+          immédiatement toutes les données locales de l’iPhone. Sur la boîte physique, la séquence de réinitialisation matérielle
+          efface définitivement toutes les clés, cartes NFC et messages.
+        </p>
+
+        <h2>6. Contact</h2>
+        <p>
+          Pour toute question relative à cette politique de confidentialité, vous pouvez ouvrir un ticket sur
+          <a href="https://github.com/jminguely/Coucou/issues">github.com/jminguely/Coucou/issues</a>.
+        </p>
+      </article>
+
+      <!-- ENGLISH -->
+      <article data-lang="en" class="hidden">
+        <h1>Privacy Policy</h1>
+        <p class="updated">Last updated: January 1, 2027</p>
+
+        <div class="summary">
+          <strong>Summary: Zero data collected</strong>
+          <p>
+            Coucou does not collect, store, track, or share any personal data. The app operates with no user accounts,
+            no cloud backend, no advertisements, and no third-party analytics or tracking SDKs.
+          </p>
+        </div>
+
+        <h2>1. Local-Only Storage</h2>
+        <p>
+          Voice messages, recorded contact labels, paired device identities, and cryptographic keys are stored exclusively on
+          your iPhone (in the iOS Keychain and local app container excluded from iCloud backups) and on your family’s physical
+          Coucou Box (encrypted at rest using ChaCha20-Poly1305).
+        </p>
+
+        <h2>2. End-to-End Encrypted Peer-to-Peer Messaging</h2>
+        <p>
+          Voice messages are transmitted directly between paired family devices over peer-to-peer <code>iroh</code> QUIC
+          connections with end-to-end encryption (X25519 + ChaCha20-Poly1305 + Ed25519 signatures). When devices are on
+          different networks behind NAT, encrypted packets may traverse a stateless relay strictly for transport; the relay
+          never stores messages and cannot decrypt audio content.
+        </p>
+
+        <h2>3. iOS Permissions Used</h2>
+        <ul>
+          <li><strong>Bluetooth</strong>: Used solely to provision Wi-Fi and pair with a nearby physical Coucou Box (gated by 2-color visual ring verification and a physical button press).</li>
+          <li><strong>Local Network</strong>: Used to connect directly to paired Coucou Boxes on the local Wi-Fi network.</li>
+          <li><strong>Microphone</strong>: Used solely when you explicitly record a voice message or a spoken name for an NFC card.</li>
+          <li><strong>Camera</strong>: Used solely to scan a one-time family invite QR code.</li>
+          <li><strong>Notifications &amp; Background App Refresh</strong>: Used locally on-device to notify you when a new voice message arrives from a paired box.</li>
+        </ul>
+
+        <h2>4. Children’s Privacy</h2>
+        <p>
+          The Coucou iOS companion app is intended solely for adult parents and invited adult relatives. Children interact
+          only with the screenless physical hardware box. No personal information from children or adults is ever collected
+          by the developer.
+        </p>
+
+        <h2>5. Data Deletion</h2>
+        <p>
+          You have complete control over your local data: removing a box in the app or uninstalling Coucou immediately erases
+          all local data on your iPhone. Triggering the physical factory-reset sequence on a Coucou Box permanently wipes all
+          stored keys, NFC pairings, and voice messages from the hardware.
+        </p>
+
+        <h2>6. Contact</h2>
+        <p>
+          If you have any questions about this privacy policy, please open an issue at
+          <a href="https://github.com/jminguely/Coucou/issues">github.com/jminguely/Coucou/issues</a>.
+        </p>
+      </article>
+    </main>
+
+    <footer>
+      <span>Coucou • Helvet</span>
+      <nav style="display:flex; gap:18px;">
+        <a href="./">Support / Assistance</a>
+        <a href="https://github.com/jminguely/Coucou">GitHub</a>
+      </nav>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var buttons = document.querySelectorAll('[data-set-lang]');
+      var sections = document.querySelectorAll('[data-lang]');
+      function setLang(lang) {
+        document.documentElement.lang = lang;
+        sections.forEach(function (el) {
+          el.classList.toggle('hidden', el.getAttribute('data-lang') !== lang);
+        });
+        buttons.forEach(function (btn) {
+          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-set-lang') === lang));
+        });
+      }
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () { setLang(btn.getAttribute('data-set-lang')); });
+      });
+      var initial = (navigator.language || '').toLowerCase().startsWith('en') ? 'en' : 'fr';
+      setLang(initial);
+    })();
+  </script>
+</body>
+</html>
